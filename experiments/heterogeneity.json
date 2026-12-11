@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "CIFAR client heterogeneity comparisons",
+  "datasets": ["cifar100"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [1.0, 0.5, 0.1],
+  "imbalances": [100],
+  "methods": ["FedAvg", "LoRA-FAIR", "FedPuReL_GM"],
+  "studies": []
+}

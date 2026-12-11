@@ -16,3 +16,15 @@ tests/*
 !docs/
 docs/*
 !docs/*.md
+!experiments/
+experiments/*
+!experiments/ablation.json
+!experiments/main.json
+!experiments/heterogeneity.json
+!experiments/imbalance.json
+!experiments/lambda.json
+!experiments/interventions.json
+!experiments/pareto.json
+!experiments/training_deployment.json
+!experiments/centralized.json
+!experiments/reference_budget.json

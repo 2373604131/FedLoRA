@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "Lambda sensitivity on two datasets and two backbones",
+  "datasets": ["cifar100", "places"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [0.5],
+  "imbalances": [100],
+  "methods": ["Fed-GraB", "FedPuReL_GM"],
+  "studies": ["lambda"]
+}

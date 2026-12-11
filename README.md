@@ -9,6 +9,11 @@ This repository contains the implementation, reproduction commands, and small
 tests. Datasets, pretrained weights, trained adapters, predictions, and experiment
 results are generated or obtained separately.
 
+The main comparisons and supplementary experiment recipes are listed in
+[docs/experiments.md](docs/experiments.md). They include the three-seed ablation,
+client heterogeneity and imbalance-factor studies, lambda sweep, module/depth diagnostics, training-versus-
+deployment control, head-tail curves, and reference-budget protocol.
+
 ## Installation
 
 Use Python 3.10 and a virtual environment. From the repository root:
@@ -46,7 +51,7 @@ Outputs go to `runs/cifar100-dir05-seed42/`. Training saves its own checkpoints;
 calibration reads the final round-100 checkpoint and writes 36 G1-P module
 weights plus merged projection matrices. Evaluation writes a CSV with macro
 All/Head/Middle/Tail and Many/Medium/Few accuracies, and per-image predictions.
-Test data are read only by `evaluate`, after calibration weights are fixed.
+Test data are read only during evaluation, after calibration weights are fixed.
 
 To interrupt at a round boundary and resume:
 
@@ -58,6 +63,31 @@ python -m fedclip.run train --method FedAvg --resume
 Use the same `--dataset`, `--seed`, `--concentration`, `--output`, and environment
 for all stages of a run. Use a separate output directory when changing the
 protocol. `--workers 0` can help when multiprocessing is unavailable.
+
+For paired training-seed experiments, explicitly set `--data-seed 42`. This holds
+client membership fixed while `--seed` controls initialization, participation,
+minibatches, augmentation, and dropout. CIFAR `--imbalance` supports 1, 50, 100,
+200 and 500; the balanced IF1 control uses 108 images per class.
+
+## Experiment recipes and figures
+
+Recipes print their complete command plan by default. Add `--execute` to run it:
+
+```bash
+python -m fedclip.reproduce experiments/ablation.json --download
+python -m fedclip.reproduce experiments/ablation.json --download --execute
+python -m fedclip.report --input runs/reproduction --output runs/summary
+python -m fedclip.plot --input runs/summary --output figures
+```
+
+Use the other recipes under `experiments/` for the main tables and supplementary
+studies. Each recipe trains its required models from scratch when checkpoints
+are absent. Matching cases share output directories across recipes. Training
+resumes its own completed rounds; study prediction caches are checked against
+their protocol. `--stage` selects one stage when prerequisites already exist.
+The report command exports CSVs, including paired ablation statistics; the plot
+command exports PDF, SVG and PNG from those CSVs. No plotted measurements or
+experiment results are embedded in the source tree.
 
 ## Baselines
 
@@ -75,7 +105,8 @@ different backbone under the same split and initialization:
 | `FedAdam` | FedAdam server update on LoRA factors |
 
 `evaluate` compares the same completed backbone with Zero-Shot, Unedited-GM,
-G1-P, WiSE-FT (0.5), LiNeS (0.5 to 1.0), and MonoSoup (Auto Effective-Rank).
+G1-P, WiSE-FT (0.5), both LiNeS directions (0.5 to 1.0 and 0.0 to 1.0),
+and MonoSoup (Auto Effective-Rank).
 The baselines use the common protocol described in [docs/protocol.md](docs/protocol.md);
 adaptations are documented there and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -106,6 +137,12 @@ weights, or private experiment files. They cover moment aggregation, dense mergi
 label-free reference loading, baseline training, and round-boundary resume.
 They do not replace complete 100-round dataset experiments.
 
+Supplementary tests cover matched ablation budgets, the lambda formula, fixed
+partitions across training seeds, the IF sample counts, disabled-V gradients,
+centralized minibatch budgets, reference sampling, statistical units, and recipes.
+This release adds runnable experiment scripts; full dataset runs and agreement
+with paper numbers have not been revalidated after this packaging change.
+
 | Location | Purpose |
 | --- | --- |
 | `fedclip/run.py` | Reproduction CLI |
@@ -115,6 +152,9 @@ They do not replace complete 100-round dataset experiments.
 | `fedclip/moments.py`, `responses.py`, `calibration.py` | Module-level G1-P |
 | `fedclip/evaluation.py` | Fixed deployment comparisons and metrics |
 | `docs/protocol.md` | Reproduction settings and method boundaries |
+| `experiments/`, `fedclip/reproduce.py` | Declared experiment grids and runner |
+| `fedclip/studies.py`, `ablation_weights.py`, `lambda_weights.py` | Supplementary experiments |
+| `fedclip/analysis.py`, `report.py`, `plot.py` | Diagnostics, statistics and figure export |
 
 The original repository's MIT license and attribution are retained. See
 [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

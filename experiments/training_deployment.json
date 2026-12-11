@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "name": "Training-time versus deployment-time deep-V removal",
+  "datasets": ["cifar100"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [0.5],
+  "imbalances": [100],
+  "methods": ["FedAvg"],
+  "disable_deep_v": [false, true],
+  "skip_studies_when_disabled": true,
+  "studies": ["depth"]
+}

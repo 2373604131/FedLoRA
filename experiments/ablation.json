@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "CIFAR six-row matched-budget ablation",
+  "datasets": ["cifar100"],
+  "seeds": [42, 43, 44],
+  "data_seed": 42,
+  "concentrations": [0.5],
+  "imbalances": [100],
+  "methods": ["FedAvg"],
+  "studies": ["ablation"]
+}

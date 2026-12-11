@@ -11,6 +11,7 @@ from .baselines import monosoup
 from .calibration import load_final
 from .io import save_arrays, sha256, write_rows
 from .moments import CachedVisual
+from .analysis import diagnostics, per_class
 
 
 def metrics(prediction, labels, split):
@@ -48,6 +49,7 @@ def evaluate(experiment):
         "G1-P": encoder.merge(weights),
         "WiSE-FT": encoder.merge(np.full(36, .5)),
         "LiNeS": encoder.merge(np.repeat(np.linspace(.5, 1., 12), 3)),
+        "LiNeS-0to1": encoder.merge(np.repeat(np.linspace(0., 1., 12), 3)),
     }
     edited, ranks = [], []
     for layer, base in enumerate(encoder.base):
@@ -74,12 +76,21 @@ def evaluate(experiment):
     out = folder / "evaluation"
     out.mkdir(exist_ok=True)
     rows = []
+    predictions = {}
+    class_rows = []
     for name, chunks in scores.items():
         cosine = np.concatenate(chunks)
         prediction = cosine.argmax(1)
+        predictions[name] = prediction
         save_arrays(out / f"{name}.npz", cosine=cosine, labels=labels, prediction=prediction)
         rows.append(dict(backbone=experiment.args.method, deployment=name,
                          **metrics(prediction, labels, experiment.split)))
+        class_rows.extend(dict(deployment=name, class_id=i, accuracy=float(value * 100))
+                          for i, value in enumerate(per_class(prediction, labels, len(experiment.classes))))
+    for row in rows:
+        row.update(diagnostics(predictions[row["deployment"]], labels, predictions["Zero-Shot"],
+                               predictions["Unedited-GM"], experiment.split))
     write_rows(out / "metrics.csv", rows)
+    write_rows(out / "per_class.csv", class_rows)
     write_rows(out / "monosoup_ranks.csv", ranks)
     return rows

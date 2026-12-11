@@ -2,10 +2,14 @@
 import numpy as np
 
 
-def make_split(labels, alpha, seed):
+def make_split(labels, alpha, seed, imbalance=100):
     """Fixed class-ID long tail, then train-only classwise Dirichlet allocation."""
     rng = np.random.RandomState(seed)
-    class_counts = [int(500 * .01 ** (c / 99)) for c in range(100)]
+    if imbalance not in (1, 50, 100, 200, 500):
+        raise ValueError("Use one of the declared IF settings: 1, 50, 100, 200, 500")
+    # The balanced control matches the LT sample budget: 108 per class.
+    class_counts = ([108] * 100 if imbalance == 1 else
+                    [int(500 * (1. / imbalance) ** (c / 99)) for c in range(100)])
     selected = [rng.permutation(np.flatnonzero(labels == c))[:n] for c, n in enumerate(class_counts)]
     clients = [[] for _ in range(20)]
     for ids in selected:
@@ -20,6 +24,11 @@ def make_split(labels, alpha, seed):
                 train_indices=np.concatenate(selected).tolist(), clients=clients,
                 client_class_counts=counts, participants=participants,
                 groups=dict(Head=list(range(30)), Middle=list(range(30, 70)), Tail=list(range(70, 100))))
+
+
+def participation(seed):
+    rng = np.random.RandomState(seed + 100000)
+    return [list(range(20))] + [rng.choice(20, 8, replace=False).tolist() for _ in range(99)]
 
 
 def partition_existing(labels, alpha=1., seed=42):

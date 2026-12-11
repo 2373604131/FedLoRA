@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "name": "Head-tail deployment tradeoffs",
+  "datasets": ["cifar100", "places"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [0.5],
+  "imbalances": [100],
+  "methods": ["FedAvg", "LoRA-FAIR"],
+  "methods_by_dataset": {"cifar100": ["FedAvg", "LoRA-FAIR"], "places": ["FedAvg"]},
+  "studies": ["pareto"]
+}

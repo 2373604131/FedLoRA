@@ -1,5 +1,6 @@
 """Client-isolated SGD and checkpointed server aggregation."""
 import time
+import math
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ from .io import save_checkpoint, write_rows
 from .model import frozen_block
 from .protection import purified_backward, temperature_kl
 from .randomness import learning_rate, seed_all
+from .training_controls import ExactBudgetBatches, disable_deep_v
 
 
 @torch.no_grad()
@@ -32,7 +34,15 @@ def train(experiment):
     model.train_factors("joint")
     if args.method == "FFA-LoRA":
         freeze_a(model)
+    if getattr(args, "disable_deep_v", False):
+        disable_deep_v(model)
+    central = getattr(args, "mode", "federated") == "central"
     controllers = ClientControllers(experiment.split, args.seed, model) if args.method == "Fed-GraB" else None
+    if controllers:
+        prior_bytes = len(experiment.split["clients"]) * len(experiment.classes) * 8
+        write_rows(folder / "prior_communication.csv", [dict(direction=direction, numeric_bytes=prior_bytes,
+                   accounting="one FP64 class-histogram upload and prior broadcast per client; simulated")
+                   for direction in ("upload", "download")])
     state = experiment.initial
     server = adam_initial(state) if args.method == "FedAdam" else {}
     history = []
@@ -56,22 +66,30 @@ def train(experiment):
         if not len(sizes):
             raise ValueError("No nonempty client was selected.")
         weights = (sizes / sizes.sum()).tolist()
+        before = state
         clients = []
         images_seen, steps, loss_sum, conflicts = 0, 0, 0., 0
         experiment.synchronize()
         start = time.perf_counter()
-        for client in selected:
-            seed = args.seed + 1000 * round_id + client
+        for client in ([None] if central else selected):
+            seed = args.seed + 1000 * round_id + (0 if client is None else client)
             seed_all(seed)
             model.broadcast(state)
             model.train()
-            ids = experiment.split["clients"][client]
+            ids = ([i for k in selected for i in experiment.split["clients"][k]] if central
+                   else experiment.split["clients"][client])
             if args.method == "Fed-LIFT" and client not in logpriors:
                 logpriors[client] = client_log_prior(
                     [experiment.data.targets[i] for i in ids], len(experiment.classes), experiment.device)
-            loader = DataLoader(Subset(experiment.data, ids), batch_size=32, shuffle=True,
-                                num_workers=args.workers, pin_memory=experiment.device.type == "cuda",
-                                drop_last=False, generator=torch.Generator().manual_seed(seed))
+            if central:
+                batch_sizes = [min(32, n - offset) for n in map(int, sizes) for offset in range(0, n, 32)]
+                loader = DataLoader(experiment.data, batch_sampler=ExactBudgetBatches(ids, batch_sizes, seed),
+                                    num_workers=args.workers, pin_memory=experiment.device.type == "cuda",
+                                    generator=torch.Generator().manual_seed(seed))
+            else:
+                loader = DataLoader(Subset(experiment.data, ids), batch_size=32, shuffle=True,
+                                    num_workers=args.workers, pin_memory=experiment.device.type == "cuda",
+                                    drop_last=False, generator=torch.Generator().manual_seed(seed))
             optimizer = torch.optim.SGD(params, lr=learning_rate(round_id), momentum=.9, weight_decay=5e-4)
             for images, labels in loader:
                 images, labels = images.to(experiment.device), labels.to(experiment.device)
@@ -98,7 +116,9 @@ def train(experiment):
         experiment.synchronize()
         local_seconds = time.perf_counter() - start
         start = time.perf_counter()
-        if args.method == "FedAdam":
+        if central:
+            state = clients[0]
+        elif args.method == "FedAdam":
             state, server = fedadam(state, clients, weights, server)
         elif args.method == "LoRA-FAIR":
             state, _ = aggregate_fair(clients, weights, seed=args.seed + 2000000 + round_id, device=str(experiment.device))
@@ -107,16 +127,29 @@ def train(experiment):
         experiment.synchronize()
         if not all(torch.isfinite(value).all() for value in state.values()):
             raise FloatingPointError("Server aggregation produced nonfinite factors.")
+        if getattr(args, "disable_deep_v", False) and any(torch.count_nonzero(state[f"{layer}.v.B"]) for layer in range(8, 12)):
+            raise ValueError("A disabled V adapter changed.")
+        if images_seen != int(sizes.sum()) or steps != sum(math.ceil(n / 32) for n in sizes):
+            raise ValueError("Training changed the declared sample/minibatch budget.")
         server_seconds = time.perf_counter() - start
+        state_bytes = sum(v.numel() * v.element_size() for v in state.values())
+        factor_bytes = (sum(v.numel() * v.element_size() for k, v in state.items() if k.endswith(".B"))
+                        if args.method == "FFA-LoRA" else state_bytes)
         row = dict(round=round_id, lr=learning_rate(round_id), clients=len(selected), images=images_seen,
                    steps=steps, loss=loss_sum / images_seen, conflicts=conflicts,
-                   local_seconds=local_seconds, server_seconds=server_seconds)
+                   local_seconds=local_seconds, server_seconds=server_seconds,
+                   trainable_parameters=sum(p.numel() for p in params),
+                   upload_bytes=0 if central else factor_bytes * len(selected),
+                   download_bytes=0 if central else factor_bytes * len(selected),
+                   full_state_bytes_per_client=state_bytes)
         history.append(row)
         saved = dict(round=round_id, state=state, server=server, history=history, signature=signature)
         if controllers:
             saved["controllers"] = controllers.state_dict()
         if round_id in (1, 25, 50, 100):
-            save_checkpoint(folder / f"round_{round_id:03d}.pt", saved)
+            save_checkpoint(folder / f"round_{round_id:03d}.pt", dict(saved, before=before,
+                            clients={} if central else dict(zip(selected, clients)),
+                            selected=selected, weights=weights))
         save_checkpoint(latest, saved)
         write_rows(folder / "training.csv", history)
         print(f"{args.method}: round {round_id}/100, loss={row['loss']:.6f}", flush=True)

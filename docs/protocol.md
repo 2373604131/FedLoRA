@@ -1,5 +1,8 @@
 # Reproduction protocol
 
+This page describes the shared protocol. Declared supplementary grids, controls,
+statistical units and commands are in [experiments.md](experiments.md).
+
 ## Model and training
 
 - OpenAI CLIP ViT-B/16, frozen visual backbone, frozen text embeddings and logit scale.
@@ -83,7 +86,8 @@ aggregation protocol is not implemented here.
 - FedAdam uses beta1=0.9, beta2=0.99, tau=0.001, server step size 0.01, initial
   first moment 0, and initial second moment tau squared.
 - WiSE-FT scales all effective updates by 0.5. LiNeS scales layers linearly from
-  0.5 to 1.0. MonoSoup uses Auto Effective-Rank on each Q/K/V effective update.
+  0.5 to 1.0; `LiNeS-0to1` also evaluates the 0.0 to 1.0 direction used in the
+  Dir 1.0 / 0.1 comparisons. MonoSoup uses Auto Effective-Rank on each Q/K/V update.
 
 ## Reproducibility limits
 

@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from .architecture import ARCH, BudgetCLIP
 from .io import save_checkpoint, sha256, write_json
-from .partition import make_split, partition_existing
+from .partition import make_split, partition_existing, participation
 from .randomness import seed_all
 
 
@@ -36,6 +36,7 @@ class Experiment:
         from .places import PlacesList
 
         self.args = args
+        self.data_seed = args.seed if args.data_seed is None else args.data_seed
         self.root = Path(args.output)
         self.root.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(args.device)
@@ -62,6 +63,8 @@ class Experiment:
         self.split_path = self.root / "split.json"
         self.initial_path = self.root / "initial.pt"
         expected = dict(protocol=PROTOCOL, dataset=args.dataset, seed=args.seed,
+                        data_seed=self.data_seed, imbalance=args.imbalance if args.dataset == "cifar100" else None,
+                        mode=args.mode, disable_deep_v=args.disable_deep_v,
                         concentration=args.concentration, classes=self.classes,
                         torch=str(torch.__version__), numpy=str(np.__version__))
         self.config_path = self.root / "protocol.json"
@@ -73,12 +76,13 @@ class Experiment:
         if self.split_path.exists():
             self.split = json.loads(self.split_path.read_text(encoding="utf-8"))
         elif prepare:
-            factory = make_split if args.dataset == "cifar100" else partition_existing
-            self.split = factory(labels, args.concentration, args.seed)
+            self.split = (make_split(labels, args.concentration, self.data_seed, args.imbalance)
+                          if args.dataset == "cifar100" else partition_existing(labels, args.concentration, self.data_seed))
+            self.split["participants"] = participation(args.seed)
             self.split["classes"] = self.classes
         else:
             raise FileNotFoundError(self.split_path)
-        if (self.split["seed"] != args.seed or self.split["concentration"] != args.concentration
+        if (self.split["seed"] != self.data_seed or self.split["concentration"] != args.concentration
                 or self.split["classes"] != self.classes):
             raise ValueError("Split does not match the requested protocol.")
         ids = np.concatenate([np.asarray(x, dtype=np.int64) for x in self.split["clients"]])
@@ -89,6 +93,8 @@ class Experiment:
             raise ValueError("Expected the official balanced CIFAR-100 training set before LT sampling.")
         if len(self.split["participants"]) != 100:
             raise ValueError("Expected the complete 100-round participation plan.")
+        if self.split["participants"] != participation(args.seed):
+            raise ValueError("Round participation plan differs from the training seed.")
         self.config = expected
         with torch.no_grad():
             prompts = [f'a photo of a {c.replace("_", " ").replace("/", " ")}.' for c in self.classes]

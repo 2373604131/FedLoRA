@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "name": "Equal sample and minibatch-budget central/federated control",
+  "datasets": ["cifar100"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [1.0],
+  "imbalances": [100],
+  "methods": ["FedAvg"],
+  "modes": ["federated", "central"],
+  "studies": ["depth"]
+}

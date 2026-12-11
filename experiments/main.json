@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "Main training and fixed deployment comparisons",
+  "datasets": ["cifar100", "places"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [0.5],
+  "imbalances": [100],
+  "methods": ["FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedPuReL_GM", "Fed-LIFT", "FedAdam"],
+  "studies": []
+}

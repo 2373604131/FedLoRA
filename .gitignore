@@ -1,0 +1,18 @@
+# Source-only allowlist. Generated data, checkpoints, results, and local notes
+# remain ignored even when they are placed inside a source directory.
+*
+!.gitignore
+!.gitattributes
+!README.md
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!requirements.txt
+!fedclip/
+fedclip/*
+!fedclip/*.py
+!tests/
+tests/*
+!tests/*.py
+!docs/
+docs/*
+!docs/*.md

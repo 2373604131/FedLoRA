@@ -1,0 +1,139 @@
+"""Portable dataset/model setup without cluster or archived-result dependencies."""
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from .architecture import ARCH, BudgetCLIP
+from .io import save_checkpoint, sha256, write_json
+from .partition import make_split, partition_existing
+from .randomness import seed_all
+
+
+METHODS = ("FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedPuReL_GM", "Fed-LIFT", "FedAdam")
+PROTOCOL = dict(model="ViT-B/16", architecture=ARCH, rounds=100, clients=20,
+                first_round_clients=20, later_round_clients=8, batch_size=32,
+                local_epochs=1, momentum=.9, weight_decay=5e-4,
+                reference_seed=42, reference_per_client=256,
+                prompt="a photo of a {}.", precision="float32", tf32=False)
+
+
+def training_transform():
+    from torchvision import transforms as T
+    return T.Compose([
+        T.RandomResizedCrop(224, scale=(.08, 1.), interpolation=T.InterpolationMode.BICUBIC),
+        T.RandomHorizontalFlip(), T.ToTensor(),
+        T.Normalize((.48145466, .4578275, .40821073), (.26862954, .26130258, .27577711)),
+    ])
+
+
+class Experiment:
+    def __init__(self, args, prepare=False):
+        import clip
+        from torchvision.datasets import CIFAR100
+        from .places import PlacesList
+
+        self.args = args
+        self.root = Path(args.output)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.device = torch.device(args.device)
+        if self.device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable. Install a CUDA PyTorch build or use --device cpu.")
+        torch.set_num_threads(args.threads)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        seed_all(args.seed)
+        pretrained, self.preprocess = clip.load(
+            "ViT-B/16", device=self.device, jit=False, download_root=args.model_cache)
+        pretrained.float().eval().requires_grad_(False)
+        transform = training_transform()
+        if args.dataset == "cifar100":
+            self.data = CIFAR100(args.data, train=True, download=args.download, transform=transform)
+            self.reference_data = CIFAR100(args.data, train=True, download=False, transform=self.preprocess)
+        else:
+            if not args.train_list:
+                raise ValueError("Places-LT requires --train-list.")
+            self.data = PlacesList(args.data, args.train_list, transform)
+            self.reference_data = PlacesList(args.data, args.train_list, self.preprocess, self.data.classes)
+        self.classes = self.data.classes
+        labels = np.asarray(self.data.targets)
+        self.split_path = self.root / "split.json"
+        self.initial_path = self.root / "initial.pt"
+        expected = dict(protocol=PROTOCOL, dataset=args.dataset, seed=args.seed,
+                        concentration=args.concentration, classes=self.classes,
+                        torch=str(torch.__version__), numpy=str(np.__version__))
+        self.config_path = self.root / "protocol.json"
+        if self.config_path.exists():
+            if json.loads(self.config_path.read_text(encoding="utf-8")) != expected:
+                raise ValueError("Output protocol/environment differs. Use a separate --output directory.")
+        elif not prepare:
+            raise FileNotFoundError("Run the prepare command for this --output directory first.")
+        if self.split_path.exists():
+            self.split = json.loads(self.split_path.read_text(encoding="utf-8"))
+        elif prepare:
+            factory = make_split if args.dataset == "cifar100" else partition_existing
+            self.split = factory(labels, args.concentration, args.seed)
+            self.split["classes"] = self.classes
+        else:
+            raise FileNotFoundError(self.split_path)
+        if (self.split["seed"] != args.seed or self.split["concentration"] != args.concentration
+                or self.split["classes"] != self.classes):
+            raise ValueError("Split does not match the requested protocol.")
+        ids = np.concatenate([np.asarray(x, dtype=np.int64) for x in self.split["clients"]])
+        if len(set(ids.tolist())) != len(ids) or set(ids.tolist()) != set(self.split["train_indices"]):
+            raise ValueError("Client partitions overlap or do not cover the selected training indices.")
+        np.testing.assert_array_equal(np.bincount(labels[ids], minlength=len(self.classes)), self.split["class_counts"])
+        if args.dataset == "cifar100" and any(n != 500 for n in np.bincount(labels, minlength=100)):
+            raise ValueError("Expected the official balanced CIFAR-100 training set before LT sampling.")
+        if len(self.split["participants"]) != 100:
+            raise ValueError("Expected the complete 100-round participation plan.")
+        self.config = expected
+        with torch.no_grad():
+            prompts = [f'a photo of a {c.replace("_", " ").replace("/", " ")}.' for c in self.classes]
+            text = F.normalize(pretrained.encode_text(clip.tokenize(prompts).to(self.device)).float(), dim=-1)
+        seed_all(args.seed)
+        self.model = BudgetCLIP(pretrained.visual, text, pretrained.logit_scale.exp().detach(), ARCH, 1)
+        self.model.to(self.device).float()
+        del pretrained
+        generated = self.model.snapshot(cpu=True)
+        if self.initial_path.exists():
+            self.initial = torch.load(self.initial_path, map_location="cpu", weights_only=True)
+            if generated.keys() != self.initial.keys() or not all(torch.equal(generated[k], self.initial[k]) for k in generated):
+                raise ValueError("Saved initialization differs from the seeded model initialization.")
+        elif prepare:
+            self.initial = generated
+        else:
+            raise FileNotFoundError(self.initial_path)
+        if prepare:
+            if not self.split_path.exists():
+                write_json(self.split_path, self.split)
+            if not self.initial_path.exists():
+                save_checkpoint(self.initial_path, self.initial)
+            if not self.config_path.exists():
+                write_json(self.config_path, expected)
+
+    def signature(self, method):
+        package = Path(__file__).parent
+        return dict(protocol=self.config, method=method, split=sha256(self.split_path),
+                    initial=sha256(self.initial_path),
+                    source={p.name: sha256(p) for p in sorted(package.glob("*.py"))})
+
+    def folder(self, method):
+        path = self.root / method
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_dataset(self):
+        if self.args.dataset == "cifar100":
+            from torchvision.datasets import CIFAR100
+            return CIFAR100(self.args.data, train=False, download=self.args.download, transform=self.preprocess)
+        from .places import PlacesList
+        if not self.args.test_list:
+            raise ValueError("Evaluation on Places-LT requires --test-list.")
+        return PlacesList(self.args.data, self.args.test_list, self.preprocess, self.classes)
+
+    def synchronize(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)

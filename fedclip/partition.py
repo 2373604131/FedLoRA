@@ -5,8 +5,8 @@ import numpy as np
 def make_split(labels, alpha, seed, imbalance=100):
     """Fixed class-ID long tail, then train-only classwise Dirichlet allocation."""
     rng = np.random.RandomState(seed)
-    if imbalance not in (1, 50, 100, 200, 500):
-        raise ValueError("Use one of the declared IF settings: 1, 50, 100, 200, 500")
+    if imbalance not in (1, 20, 50, 100, 200, 500):
+        raise ValueError("Use one of the declared IF settings: 1, 20, 50, 100, 200, 500")
     # The balanced control matches the LT sample budget: 108 per class.
     class_counts = ([108] * 100 if imbalance == 1 else
                     [int(500 * (1. / imbalance) ** (c / 99)) for c in range(100)])

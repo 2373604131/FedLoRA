@@ -1,160 +1,122 @@
-# Federated CLIP/LoRA with G1-P
+# FedLoRA
 
-Source code for module-level G1-P deployment calibration of federated CLIP/LoRA
-models on CIFAR-100-LT and Places-LT. The pipeline trains a global model, estimates
-module responses using unlabeled local training images, and merges calibrated
-LoRA updates into one global visual encoder.
+Post-training calibration for federated CLIP/LoRA on long-tailed image
+classification. The main method, **G1-P+ (MC + AG + SR)**, estimates how much
+of each update's effect is shared across images. It adjusts the strength of
+calibration using the global model's predictions on semantically reweighted
+reference images. The result is a single merged visual encoder.
 
-This repository contains the implementation, reproduction commands, and small
-tests. Datasets, pretrained weights, trained adapters, predictions, and experiment
-results are generated or obtained separately.
+The release includes training, deployment, evaluation and figure scripts for
+CIFAR-100-LT, Places-LT and ImageNet-LT. It contains no datasets, checkpoints,
+predictions or paper results.
 
-The main comparisons and supplementary experiment recipes are listed in
-[docs/experiments.md](docs/experiments.md). They include the three-seed ablation,
-client heterogeneity and imbalance-factor studies, lambda sweep, module/depth diagnostics, training-versus-
-deployment control, head-tail curves, and reference-budget protocol.
+- [Method and training protocol](docs/protocol.md)
+- [Experiment recipes, tables and diagnostics](docs/experiments.md)
+- [Attribution and dependencies](THIRD_PARTY_NOTICES.md)
 
-## Installation
+## Install
 
-Use Python 3.10 and a virtual environment. From the repository root:
+Use Python 3.10 in a virtual environment. From the repository root, run
 
 ```bash
 python -m venv .venv
-# Linux/macOS:
+# Linux or macOS
 source .venv/bin/activate
-# Windows PowerShell: .venv\Scripts\Activate.ps1
+# Windows PowerShell
+# .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu118
 python -m pip install -r requirements.txt
 ```
 
-The CUDA command follows the [PyTorch version-specific installation instructions](https://pytorch.org/get-started/previous-versions/#v260).
-Choose the matching CPU or CUDA wheel if required by your machine. Training is
-intended for a CUDA GPU; `--device cpu` is available for small development runs.
-The [official OpenAI CLIP package](https://github.com/openai/CLIP) is pinned to a
-source commit. Its ViT-B/16 weights download into `cache/models/` on first use.
+Choose the [PyTorch wheel](https://pytorch.org/get-started/previous-versions/#v260)
+that matches your system. The benchmark uses CUDA. Small development runs can
+use `--device cpu --workers 0`. OpenAI CLIP downloads ViT-B/16 into
+`cache/models/` on first use.
 
-## CIFAR-100-LT
-
-Run all commands from the repository root. The default setting is Dirichlet
-0.5, seed 42, imbalance factor 100. Preparation creates the training subset,
-client partitions, round participation schedule, and shared LoRA initialization.
+## Run one CIFAR-100-LT experiment
 
 ```bash
 python -m fedclip.run prepare --download
-python -m fedclip.run train --method FedAvg
+python -m fedclip.run train --method FedAvg --resume
 python -m fedclip.run calibrate --method FedAvg
 python -m fedclip.run evaluate --method FedAvg
 ```
 
-Outputs go to `runs/cifar100-dir05-seed42/`. Training saves its own checkpoints;
-calibration reads the final round-100 checkpoint and writes 36 G1-P module
-weights plus merged projection matrices. Evaluation writes a CSV with macro
-All/Head/Middle/Tail and Many/Medium/Few accuracies, and per-image predictions.
-Test data are read only during evaluation, after calibration weights are fixed.
+The default directory is `runs/cifar100-dir05-seed42/`. Preparation fixes the
+long-tailed subset, client assignments, participation and initialization.
+Training resumes at round boundaries. Use `--stop-round 1` on the first
+training call for a quick check. Calibration requires round 100.
 
-To interrupt at a round boundary and resume:
+Each of the five draws uses up to 32 unlabeled training images per client.
+Calibration saves each draw's sampling plan, global moments, adaptive gate and
+36 coefficients. The draw-0 merged projection matrices are in
+`FedAvg/calibration/merged_projections.pt`. Evaluation scores each merged model
+individually. See `FedAvg/evaluation/metrics.csv` for means and
+`draw_metrics.csv` for individual measurements. `G1-P+` is the complete method.
+`G1-P` is the fixed-strength control with λ = 1.
+
+## Prepare additional inputs
+
+CIFAR-100 is available through `--download`. To use the full recipe grid,
+prepare the following inputs once.
+
+- **Places-LT**. Follow the [OLTR dataset instructions](https://github.com/zhmiao/OpenLongTailRecognition-OLTR#datasets).
+  Place the images under `data/places/` so the paths in
+  `Places_LT_train.txt` and `Places_LT_test.txt` resolve there. Keep both lists
+  in the same directory. Category names are derived from the official paths.
+- **ImageNet-LT**. Provide the ImageNet images under `data/imagenet/` with
+  `train/<synset>/` and `val/<synset>/` subdirectories. Run the metadata command
+  below to fetch the public LT lists and build `clip_classes.json` by matching
+  WordNet IDs to OpenAI CLIP names. This command downloads no images.
+- **FedYoYo**. The second command retrieves the exact upstream augmentation
+  policy into `cache/fedyoyo/`. The training command can also fetch it with
+  `--download`. The file is checked against the pinned SHA-256 before loading.
 
 ```bash
-python -m fedclip.run train --method FedAvg --stop-round 1
-python -m fedclip.run train --method FedAvg --resume
+python -m fedclip.assets imagenet
+python -m fedclip.assets fedyoyo
 ```
 
-Use the same `--dataset`, `--seed`, `--concentration`, `--output`, and environment
-for all stages of a run. Use a separate output directory when changing the
-protocol. `--workers 0` can help when multiprocessing is unavailable.
+The metadata helper verifies each source and reuses local files. For offline
+setup, place the two ImageNet-LT lists, CLIP prompt notebook (`clip.ipynb`)
+and WordNet index (`index.json`) in the metadata directory before running it.
+Sources and checksums are listed in [assets.py](fedclip/assets.py).
 
-For paired training-seed experiments, explicitly set `--data-seed 42`. This holds
-client membership fixed while `--seed` controls initialization, participation,
-minibatches, augmentation, and dropout. CIFAR `--imbalance` supports 1, 50, 100,
-200 and 500; the balanced IF1 control uses 108 images per class.
+## Reproduce the paper experiments
 
-## Experiment recipes and figures
-
-Recipes print their complete command plan by default. Add `--execute` to run it:
+Recipes print commands by default. Add `--execute` to run them. This example
+runs the six trainers on CIFAR-100-LT only, then collects and plots the outputs.
 
 ```bash
-python -m fedclip.reproduce experiments/ablation.json --download
-python -m fedclip.reproduce experiments/ablation.json --download --execute
+python -m fedclip.reproduce experiments/main.json --dataset cifar100 --download --execute
 python -m fedclip.report --input runs/reproduction --output runs/summary
 python -m fedclip.plot --input runs/summary --output figures
 ```
 
-Use the other recipes under `experiments/` for the main tables and supplementary
-studies. Each recipe trains its required models from scratch when checkpoints
-are absent. Matching cases share output directories across recipes. Training
-resumes its own completed rounds; study prediction caches are checked against
-their protocol. `--stage` selects one stage when prerequisites already exist.
-The report command exports CSVs, including paired ablation statistics; the plot
-command exports PDF, SVG and PNG from those CSVs. No plotted measurements or
-experiment results are embedded in the source tree.
+Omit `--dataset` for all datasets in a recipe. Use
+[main.json](experiments/main.json) for Table 1,
+[post_training.json](experiments/post_training.json) for Table 2 and its
+FedAdam extension, and [ablation.json](experiments/ablation.json) for Table 3.
+See the [experiment guide](docs/experiments.md) for the full commands, data
+paths, matched controls, budget scans and aggregation rules. The
+[deep V analysis](docs/experiments.md#deep-v-analysis) adds the direction and
+matched score suppression panels.
 
-## Baselines
+Recipes share matching checkpoints under `runs/reproduction/`. Keep the same
+code, environment and run settings when resuming. Use a fresh output directory
+when switching from the previous fixed G1-P release. The earlier release is
+available at [7de268e](https://github.com/2373604131/FedLoRA/tree/7de268efb7f694c7f57ba7d66e53d3827b7f8879).
 
-Change `--method` in the train, calibrate, and evaluate commands to reproduce a
-different backbone under the same split and initialization:
-
-| CLI method | Training / aggregation |
-| --- | --- |
-| `FedAvg` | Sample-weighted averaging of LoRA factors |
-| `FFA-LoRA` | Fixed initial A, train and aggregate B |
-| `LoRA-FAIR` | Factor averaging followed by the FAIR B correction |
-| `Fed-GraB` | Fed-GraB* adaptation using a global training-frequency prior |
-| `FedPuReL_GM` | Temperature-aligned KL and per-tensor gradient purification |
-| `Fed-LIFT` | Client-local logit adjustment with factor FedAvg |
-| `FedAdam` | FedAdam server update on LoRA factors |
-
-`evaluate` compares the same completed backbone with Zero-Shot, Unedited-GM,
-G1-P, WiSE-FT (0.5), both LiNeS directions (0.5 to 1.0 and 0.0 to 1.0),
-and MonoSoup (Auto Effective-Rank).
-The baselines use the common protocol described in [docs/protocol.md](docs/protocol.md);
-adaptations are documented there and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Places-LT
-
-Obtain the Places images and `Places_LT_train.txt` / `Places_LT_test.txt` from
-the [OLTR dataset instructions](https://github.com/zhmiao/OpenLongTailRecognition-OLTR#datasets).
-Keep the official image paths and class IDs. Set `--data` to the image root so
-that paths in the lists resolve relative to it. Class names are derived from
-the standard Places category directory names.
-
-```bash
-python -m fedclip.run prepare --dataset places --data data/places --train-list data/places/Places_LT_train.txt --output runs/places-dir05-seed42
-python -m fedclip.run train --dataset places --data data/places --train-list data/places/Places_LT_train.txt --output runs/places-dir05-seed42 --method FedAvg
-python -m fedclip.run calibrate --dataset places --data data/places --train-list data/places/Places_LT_train.txt --output runs/places-dir05-seed42 --method FedAvg
-python -m fedclip.run evaluate --dataset places --data data/places --train-list data/places/Places_LT_train.txt --test-list data/places/Places_LT_test.txt --output runs/places-dir05-seed42 --method FedAvg
-```
-
-## Validation and layout
+## Checks
 
 ```bash
 python -m unittest discover -s tests -v
 python -m fedclip.run --help
 ```
 
-Tests use small synthetic models and images; they require no dataset, pretrained
-weights, or private experiment files. They cover moment aggregation, dense merging,
-label-free reference loading, baseline training, and round-boundary resume.
-They do not replace complete 100-round dataset experiments.
+The tests use synthetic inputs. They cover client aggregation, gate direction,
+energy decomposition, reference sampling, training, resume and paired statistics.
+Full benchmark reruns require the datasets and complete training schedules.
 
-Supplementary tests cover matched ablation budgets, the lambda formula, fixed
-partitions across training seeds, the IF sample counts, disabled-V gradients,
-centralized minibatch budgets, reference sampling, statistical units, and recipes.
-This release adds runnable experiment scripts; full dataset runs and agreement
-with paper numbers have not been revalidated after this packaging change.
-
-| Location | Purpose |
-| --- | --- |
-| `fedclip/run.py` | Reproduction CLI |
-| `fedclip/runtime.py`, `partition.py`, `places.py` | Data and model preparation |
-| `fedclip/model.py`, `architecture.py` | Frozen CLIP with Q/K/V LoRA |
-| `fedclip/training.py`, `baselines.py`, `protection.py`, `fedgrab.py` | Training methods |
-| `fedclip/moments.py`, `responses.py`, `calibration.py` | Module-level G1-P |
-| `fedclip/evaluation.py` | Fixed deployment comparisons and metrics |
-| `docs/protocol.md` | Reproduction settings and method boundaries |
-| `experiments/`, `fedclip/reproduce.py` | Declared experiment grids and runner |
-| `fedclip/studies.py`, `ablation_weights.py`, `lambda_weights.py` | Supplementary experiments |
-| `fedclip/analysis.py`, `report.py`, `plot.py` | Diagnostics, statistics and figure export |
-
-The original repository's MIT license and attribution are retained. See
-[LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The original MIT license and attribution are retained in [LICENSE](LICENSE).

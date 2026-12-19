@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "name": "Main training and fixed deployment comparisons",
-  "datasets": ["cifar100", "places"],
+  "name": "Table 1, six federated trainers and five paired calibration draws",
+  "datasets": ["cifar100", "places", "imagenet"],
   "seeds": [42],
   "data_seed": 42,
   "concentrations": [0.5],
   "imbalances": [100],
-  "methods": ["FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedPuReL_GM", "Fed-LIFT", "FedAdam"],
+  "methods": ["FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedYoYo", "FedPuReL_GM"],
   "studies": []
 }

@@ -20,6 +20,8 @@ docs/*
 experiments/*
 !experiments/ablation.json
 !experiments/main.json
+!experiments/post_training.json
+!experiments/matched_budget.json
 !experiments/heterogeneity.json
 !experiments/imbalance.json
 !experiments/lambda.json
@@ -28,3 +30,4 @@ experiments/*
 !experiments/training_deployment.json
 !experiments/centralized.json
 !experiments/reference_budget.json
+!experiments/suppression.json

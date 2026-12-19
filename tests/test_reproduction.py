@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -16,11 +17,12 @@ from torch.utils.data import TensorDataset
 from fedclip.architecture import ARCH, BudgetCLIP, updates
 from fedclip.baselines import adam_initial, fedadam, monosoup, weighted_factors
 from fedclip.evaluation import metrics
-from fedclip.moments import (CachedVisual, MomentAccumulator, PlacesImagesOnly,
-                             aggregate_moments, g1_weights, sample_reference)
+from fedclip.federated_moments import aggregate, reference_plan
+from fedclip.moments import CachedVisual, PlacesImagesOnly
 from fedclip.partition import make_split, partition_existing
 from fedclip.randomness import seed_all
 from fedclip.runtime import METHODS
+from fedclip.suppression import analyze, match_rms, measure
 from fedclip.training import train
 
 
@@ -57,6 +59,8 @@ class TinyExperiment:
         self.classes = ["a", "b", "c"]
         self.data = TensorDataset(torch.randn(6, 3, 8, 8), torch.tensor([0, 1, 2, 0, 1, 2]))
         self.data.targets = [0, 1, 2, 0, 1, 2]
+        self.reference_data = self.data
+        self.args.dataset, self.args.fedyoyo_dir = "cifar100", None
         self.split = dict(clients=[[0, 1, 2], [3, 4, 5]], participants=[[0, 1]] * 100,
                           client_class_counts=[[1, 1, 1], [1, 1, 1]], class_counts=[2, 2, 2])
 
@@ -79,18 +83,19 @@ class ReproductionTests(unittest.TestCase):
 
     def test_client_moments_match_direct_weighted_moments(self):
         clients = [list(range(9)), list(range(9, 12)), []]
-        plan = sample_reference(clients, cap=4, seed=42)
+        plan = reference_plan(clients, draw=0, cap=4)
         rng = np.random.RandomState(5)
         a = rng.randn(len(plan["indices"]), 36, 3)
-        d = rng.randn(len(a), 3)
-        accum = MomentAccumulator(3, 3)
-        accum.add(a, d, plan["owners"])
-        moments = aggregate_moments(*accum.local_means(plan["m"]), plan["p"])
-        np.testing.assert_allclose(moments["M"], np.einsum("b,bsc->cs", plan["q"], a), atol=1e-14)
-        np.testing.assert_allclose(moments["S"], np.einsum("b,bsc,btc->st", plan["q"], a, a), atol=1e-14)
-        expected = 1 - np.sum(moments["M"] ** 2, axis=0) / np.diag(moments["S"])
-        np.testing.assert_allclose(g1_weights(moments["M"], moments["S"]), expected)
-        np.testing.assert_array_equal(g1_weights(np.zeros((3, 36)), np.zeros((36, 36))), 1.)
+        means, energies = np.zeros((3, 3, 36)), np.zeros((3, 36))
+        for k in np.unique(plan["owners"]):
+            local = a[plan["owners"] == k]
+            means[k] = local.mean(0).T
+            energies[k] = np.square(local).sum(2).mean(0)
+        probs = rng.dirichlet(np.ones(3), size=len(a))
+        moments, _ = aggregate(plan, probs, probs, means, energies)
+        # Local values cross a float32 packet boundary before the server reduction.
+        np.testing.assert_allclose(moments["M"], np.einsum("b,bsc->cs", plan["q"], a), atol=1e-7)
+        np.testing.assert_allclose(moments["e"], np.einsum("b,bsc,bsc->s", plan["q"], a, a), atol=3e-7)
 
     def test_reference_loader_cannot_access_labels(self):
         class Sample:
@@ -128,6 +133,30 @@ class ReproductionTests(unittest.TestCase):
                 direct, _ = encoder.forward(images, encoder.merge(weights))
                 cached = encoder.suffix(prefixes[site // 3], site)
                 torch.testing.assert_close(cached, direct, atol=1e-6, rtol=1e-5)
+            contrasts, scores = measure(encoder, images)
+            weights = np.ones(36)
+            weights[26::3] = 0.
+            joint, _ = encoder.forward(images, encoder.merge(weights))
+            diff = scores - (F.normalize(joint, dim=-1) @ encoder.text.T).numpy()
+            np.testing.assert_allclose(contrasts[:, -1], diff - diff.mean(1, keepdims=True), atol=1e-6)
+
+    def test_suppression_uses_equal_reference_rms_and_averages_per_image(self):
+        ref = np.random.RandomState(7).normal(size=(4, 5, 3))
+        q = np.array([.1, .2, .3, .4])
+        fit = match_rms(ref, q)
+        mean, shared, varying, a, b = fit
+        np.testing.assert_allclose(shared * a, np.minimum(shared, varying))
+        np.testing.assert_allclose(varying * b, shared * a)
+        np.testing.assert_allclose(np.einsum("n,nsc->sc", q, ref - mean), 0., atol=1e-15)
+        z = np.array([[2., 1., 0.], [0., 1., 2.]])
+        fits = [fit] + [match_rms(ref * 0., q)] * 4
+        rows, images = analyze(fits, z, ref[:2], np.array([0, 2]), dict(Head=[0], Tail=[2]))
+        self.assertEqual(len(rows), 82)
+        self.assertEqual([r["image_index"] for r in images], [1])
+        adjusted = z[1] - a[-1] * mean[-1]
+        self.assertAlmostEqual(images[0]["Shared"], (adjusted[2] - max(adjusted[:2]) - 1.) / 5)
+        with self.assertRaises(ValueError):
+            match_rms(ref, 2 * q)
 
     def test_partitions_are_train_only_reproducible_and_cover_images(self):
         labels = np.repeat(np.arange(100), 500)
@@ -164,7 +193,11 @@ class ReproductionTests(unittest.TestCase):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as root:
                 run = TinyExperiment(root, method)
                 frozen = {k: v.clone() for k, v in run.model.visual.state_dict().items()}
-                with contextlib.redirect_stdout(io.StringIO()):
+                # The tiny fixture has tensor inputs. Supply two views without fetching the image policy.
+                def views(data, ids, *args):
+                    x, y = data.tensors
+                    return TensorDataset(x[ids], x[ids].flip(-1), y[ids])
+                with contextlib.redirect_stdout(io.StringIO()), patch("fedclip.fedyoyo.TwoViews", views):
                     checkpoint = train(run)
                 saved = torch.load(checkpoint, weights_only=False)
                 self.assertEqual(saved["round"], 1)

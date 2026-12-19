@@ -1,99 +1,139 @@
-# Reproduction protocol
+# Training and calibration protocol
 
-This page describes the shared protocol. Declared supplementary grids, controls,
-statistical units and commands are in [experiments.md](experiments.md).
+The [experiment guide](experiments.md) lists the dataset grids, table
+definitions and commands. The primary metric is macro top-1 accuracy (All).
 
-## Model and training
+## Training
 
-- OpenAI CLIP ViT-B/16, frozen visual backbone, frozen text embeddings and logit scale.
-- Prompt: `a photo of a {}.`; underscores and slashes in class names become spaces.
-- LoRA on Q, K and V in all 12 visual transformer blocks; rank 8, scale alpha/r = 2,
-  input dropout 0.25; Kaiming-uniform A and zero B. Joint training has 442,368
-  trainable parameters; FFA-LoRA trains the 221,184 B parameters.
-- FP32, TF32 disabled, activation checkpointing across all adapted blocks.
-- 20 clients, 100 rounds. Round 1 uses all clients; later rounds sample 8 without
-  replacement using `RandomState(seed + 100000)`.
-- One local epoch, batch size 32, keep the final incomplete batch. Fresh SGD per
-  client per round, momentum 0.9, weight decay 0.0005, no Nesterov.
-- Round 1 learning rate: 0.00001. For rounds 2 through 100:
-  `0.001 * (1 + cos(pi * (round - 2) / 99)) / 2`.
-- Client seed: `seed + 1000 * round + client_id`. Aggregation weights are client
-  training sample counts normalized over participating clients.
-- Training uses random resized crop to 224 (scale 0.08 to 1), bicubic
-  interpolation, random horizontal flip and CLIP normalization. Reference and
-  test images use the deterministic CLIP preprocessing transform.
-- The primary model is the round-100 checkpoint. Test scores do not select
-  rounds, learning rates, module coefficients, or baseline parameters.
+The base model is OpenAI CLIP ViT-B/16. The original visual weights, text
+prototypes and logit scale are frozen. Each class has one prompt,
+`a photo of a {}.`, with underscores and slashes replaced by spaces.
+Each of the 12 visual transformer blocks receives one rank-8 LoRA adapter
+on each Q, K and V projection. There are 36 effective updates, with
+`D_s = 2 B_s @ A_s`, Kaiming-uniform A, zero B and input dropout 0.25.
+Joint training updates 442,368 parameters. FFA-LoRA updates 221,184.
 
-## Data
+The simulation uses 20 clients and 100 rounds. All clients participate in
+round one. An independent `RandomState(seed + 100000)` selects 8 without
+replacement in each later round. Each starts from the same current state.
+Client seeds are `seed + 1000 * round + client_id`. Participating clients
+are weighted by their local training set size.
 
-CIFAR-100-LT is sampled from the official 50,000-image training set, with
-`int(500 * 0.01 ** (class_id / 99))` images per class in class-ID order.
-Client assignment is classwise Dirichlet, default concentration 0.5. The test set
-is the official balanced 10,000-image test split. Head/Middle/Tail use class IDs
-0-29 / 30-69 / 70-99.
+Each client takes one epoch of fresh SGD, batch size 32, momentum 0.9, weight
+decay 0.0005, no Nesterov, retaining the incomplete final batch. The learning
+rate is 0.00001 in round one and
+`0.001 * (1 + cos(pi * (round - 2) / 99)) / 2` in rounds 2 to 100.
+The model uses FP32, disables TF32, and checkpoints activations during training.
+Training applies a random resized crop to 224 (scale 0.08 to 1, bicubic), random
+horizontal flip and CLIP normalization. Reference and test images use deterministic
+CLIP preprocessing. Calibration always loads the global model (GM) from round 100.
 
-Places-LT uses the official long-tail training list without additional long-tail
-subsampling. Client assignment uses the same training-only Dirichlet procedure.
-Head/Middle/Tail are the top 30%, next 40%, and remaining classes sorted by
-descending training frequency with stable tie-breaking.
+## Data and metrics
 
-All grouped accuracies are macro averages over classes present in the test set.
-Many/Medium/Few use training counts >100, 21-100, and <=20. `All_micro` is also
-reported separately. Accuracy values in the evaluation CSV are percentages.
+CIFAR-100-LT starts from the official 50,000 training images. At IF100,
+class c contributes `int(500 * 0.01 ** (c / 99))` examples, for 10,847
+in total. Classwise Dirichlet allocation uses concentration 0.5 by default,
+with boundaries floored after multiplying cumulative proportions by class
+size. The balanced 10,000-image test split is unchanged. Head, Middle and
+Tail use class IDs 0–29, 30–69 and 70–99.
 
-## G1-P
+Places-LT and ImageNet-LT use their official long-tailed training lists directly.
+They use classwise client allocation and stable sorting by descending training
+frequency. Groups split at floor(0.3 C) and floor(0.7 C). The group sizes are
+109/146/110 and 300/400/300, respectively. ImageNet-LT prompts are resolved by
+synset ID and encoded in batches of 128.
 
-For each client, sample up to 256 local training images uniformly without labels,
-with `RandomState(42 + client_id)`. Let `p_k = n_k / sum_j n_j`; each reference
-image from client k has weight `p_k / m_k`.
+All, Head, Middle and Tail are percentages averaged equally over classes.
+Many, Medium and Few use training counts above 100, from 20 through 100,
+and below 20. `All_micro` weights images equally. The additional Balancedness
+statistic averages `exp(-(a_i-a_j)^2 / 0.01)` over all ordered class pairs
+including the diagonal, using FP64 class accuracies in [0, 1]. Tail-to-head
+errors use all true tail images as the denominator.
 
-For each of the 36 Q/K/V modules, compare the full adapted encoder with the
-encoder omitting that module's effective update. Project the normalized feature
-difference onto the fixed text features, center across classes, and divide by
-the square root of the number of classes. These vectors are the module responses.
+## G1-P+ calibration
 
-Compute client means and then aggregate them with p_k. Let M contain the global
-mean responses and S the global second-moment Gram matrix. With fixed lambda=1:
+[Calibration](../fedclip/calibration.py) measures the frozen model without
+gradients or reference labels. [Federated moments](../fedclip/federated_moments.py)
+implements the two client uploads, one server broadcast and closed-form solution.
 
-`w_s = clip(1 - ||M[:, s]||^2 / S[s, s], 0, 1)`
+**Reference sampling.** The calibration protocol revisits all training clients.
+For draw r in 0 through 4, client k samples up to 512 local training indices
+without replacement using `RandomState(1000 * r + k)`. Take the first
+`min(32, n_k)` samples for the main comparison. This gives 640 images per draw
+when each client has at least 32. Define α_k as the client's fraction of the
+training population. Each sampled image on that client has mass α_k / m_k.
+Write E for the weighted average of local means using these masses.
 
-A module with zero response energy receives weight 1. There is no epsilon,
-test-fitted parameter, SVD, or layer-index rule in G1-P. The final visual
-projection is `W_s + w_s * (2 * B_s @ A_s)`. Calibration saves these actual merged
-projection matrices. Reference statistics are computed before test evaluation.
+**Module calibration (MC).** For an image x, let h_G and h_{−s} denote
+normalized features from the full GM and the GM with only update s removed.
+The latter restores the pretrained projection rows. A prefix cache reuses
+unchanged transformer blocks. Project the difference onto the C normalized
+text prototypes, subtract the mean over classes, and divide by √C to obtain
+the vector a_s(x). The response uses cosine scores before logit scaling.
+Each μ_s is the population-weighted mean of the clients’ response vectors.
 
-The implementation simulates clients locally. Linear aggregation of moments is
-compatible with secure aggregation, but a network or cryptographic secure
-aggregation protocol is not implemented here.
+```text
+μ_s = Σ_k α_k mean_k(a_s)       b_s = ||μ_s||²
+e_s = Σ_k α_k mean_k(||a_s||²)  v_s = max(0, e_s - b_s)
+```
+
+The server sums the signed mean vectors before squaring. Opposing client
+responses can therefore cancel. The second moment is a single energy per
+module. Both moments use the original sample masses throughout.
+
+**Semantic reweighting (SR).** Let q₀ and p_G be the zero-shot and GM softmax
+probabilities, computed using CLIP's frozen logit scale in FP64. Each client
+uploads its mean q₀. The server broadcasts the aggregate prior π. Each client
+computes ρ for the same images and sends the mean numerator, mean denominator,
+response means and diagonal energies.
+
+```text
+π = E[q₀]                    ρ(x) = mean_c (q₀,c(x) / max(π_c, 1e-12))
+p̄ = E[ρ p_G] / E[ρ]
+```
+
+**Adaptive gate (AG).** The shared strength uses twice the KL divergence
+from the uniform distribution U to this marginal. A probability floor is
+applied inside the log.
+
+```text
+λ = max(0, 2 mean_c log((1/C) / max(p̄_c, 1e-12)))
+w_s = v_s / (v_s + λ b_s)   if the denominator is positive, else 1
+W_s* = W_s + w_s D_s
+```
+
+Each deployment merges 36 updates into 12 dense attention projection matrices.
+Inference uses a single visual path and the original text prototypes. Report
+the mean of the five independently measured accuracies. The weights and
+predictions are never averaged into an ensemble.
+
+**Communication.** The simulator encodes client and broadcast packets in
+little-endian FP32 and aggregates decoded values in FP64. Each nonempty client
+uploads C values, receives C, then uploads C + 1 + 36C + 36. The cost per
+draw is the sum of these numerical payloads. Offline comparisons such as
+`ClientLocal` are separate from the deployed protocol. The simulator provides
+no network transport or formal privacy guarantee.
 
 ## Baseline conventions
 
-- FFA-LoRA copies the initial A factors exactly; only B is optimized and averaged.
-- LoRA-FAIR uses 1,000 SGD correction steps, learning rate 0.01, regularization 1,
-  and sample-weighted client aggregation. Its server RNG is
-  `seed + 2000000 + round`.
-- Fed-GraB means **Fed-GraB*** in comparisons: SGB/PID with a global
-  training-frequency prior in place of the original norm-based DPA. It accesses
-  training class histograms and retains per-client controller state. This extra
-  prior information is specific to this adaptation, not an input to G1-P.
-- FedPuReL_GM uses only the global-model variant, temperature-aligned KL, and
-  per-tensor gradient purification. The common scale, data partition and isolated
-  optimizer states above define this reproduction, rather than all defaults of
-  the upstream implementation.
-- Fed-LIFT is a federated local logit-adjustment adaptation: each client uses its
-  own empirical class prior; it is not the entire centralized LIFT pipeline.
-- FedAdam uses beta1=0.9, beta2=0.99, tau=0.001, server step size 0.01, initial
-  first moment 0, and initial second moment tau squared.
-- WiSE-FT scales all effective updates by 0.5. LiNeS scales layers linearly from
-  0.5 to 1.0; `LiNeS-0to1` also evaluates the 0.0 to 1.0 direction used in the
-  Dir 1.0 / 0.1 comparisons. MonoSoup uses Auto Effective-Rank on each Q/K/V update.
+- FedAvg averages A and B separately. FFA-LoRA keeps the original A fixed.
+- LoRA-FAIR applies 1,000 B-correction SGD steps at learning rate 0.01 with
+  regularization 1. Server RNG uses `seed + 2000000 + round`.
+- Fed-GraB* uses SGB/PID with a global training-frequency prior in place of
+  norm-based DPA. Each client retains its own controller state.
+- FedYoYo estimates effective class counts in two deterministic-view feature
+  passes with independent shuffles. The server updates its running counts.
+  Each local step mixes the prior with the local frequency (0.1) and uses
+  weak and strong views, prior exponent 1.5, temperature 1.5, 50-round warmup
+  and masked distillation weight 4. The upstream policy uses a 112-pixel cutout.
+- FedPuReL_GM uses the global model variant, temperature-aligned KL and
+  per-tensor gradient purification.
+- Additional trainers include FedAdam (β₁ = 0.9, β₂ = 0.99, τ = 0.001,
+  step 0.01, initial moments 0 and τ²) and a client-local Fed-LIFT adaptation.
+- WiSE-FT scales every update by 0.5. LiNeS increases linearly from 0.5 to
+  1.0 with depth. `LiNeS-0to1` is a separate comparator. MonoSoup applies Auto
+  Effective-Rank to each effective Q/K/V update.
 
-## Reproducibility limits
-
-Seeds, splits, initialization, protocol, runtime versions, and source hashes are
-recorded in generated run files. Resume restores the server optimizer and
-Fed-GraB controller state where applicable. Use the same code and environment
-when resuming. Hardware and numerical-library differences can still change
-floating-point trajectories; full benchmark reproduction requires the datasets,
-pretrained model, and complete training runs.
+Training and calibration are separate. The released calibration rule is fixed
+and uses no test labels during fitting. Earlier method development considered
+benchmark feedback when choosing the gate, reference cap and semantic weighting.

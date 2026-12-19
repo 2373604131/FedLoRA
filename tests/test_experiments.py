@@ -12,15 +12,16 @@ import torch
 
 from fedclip.ablation_weights import energy, fit, match, source_positions
 from fedclip.analysis import diagnostics, prediction_states, spearman
+from fedclip.federated_moments import reference_plan
 from fedclip.io import sha256, write_json, write_rows
 from fedclip.lambda_weights import lambda_weights
-from fedclip.moments import CachedVisual, g1_weights
+from fedclip.moments import CachedVisual
 from fedclip.architecture import updates
 from fedclip.partition import make_split, participation
 from fedclip.report import ablation_statistics, collect
 from fedclip.reproduce import commands
 from fedclip.run import parser
-from fedclip.studies import evaluate_vectors, intervention_vectors, nested_plan, pareto_vectors
+from fedclip.studies import evaluate_vectors, intervention_vectors, pareto_vectors
 from fedclip.training import train
 from fedclip.training_controls import ExactBudgetBatches, disable_deep_v
 from test_reproduction import TinyExperiment, tiny_model
@@ -33,7 +34,7 @@ class ExperimentTests(unittest.TestCase):
 
     def test_declared_if_counts_and_fixed_membership(self):
         labels = np.repeat(np.arange(100), 500)
-        for imbalance, expected in ((1, 10800), (50, 12608), (100, 10847), (200, 9502), (500, 8155)):
+        for imbalance, expected in ((1, 10800), (20, 15907), (50, 12608), (100, 10847), (200, 9502), (500, 8155)):
             split = make_split(labels, .5, 42, imbalance)
             self.assertEqual(sum(split["class_counts"]), expected)
             np.testing.assert_array_equal(np.bincount(labels[split["train_indices"]], minlength=100), split["class_counts"])
@@ -52,7 +53,7 @@ class ExperimentTests(unittest.TestCase):
         samples = rng.randn(80, 36, 100)
         M = samples.mean(0).T
         S = np.einsum("bsc,btc->st", samples, samples) / len(samples)
-        frozen = g1_weights(M, S)
+        frozen = lambda_weights(M, S, 2.)
         vectors, _, audit = fit(42, M, S, frozen)
         self.assertEqual(len(vectors), 25)
         target = energy(np.diag(S), frozen)
@@ -74,15 +75,15 @@ class ExperimentTests(unittest.TestCase):
         for strength in (0., .25, .5, 1., 2., 4.):
             expected = 1. if strength == 0 else 6 / (6 + strength * 4)
             np.testing.assert_allclose(lambda_weights(M, S, strength), expected)
-        np.testing.assert_allclose(lambda_weights(M, S, 1.), g1_weights(M, S))
+        np.testing.assert_allclose(lambda_weights(M, S, 1.), 1 - (M * M).sum(0) / np.diag(S))
 
     def test_budget_repeats_are_independent_and_nested(self):
         clients = [list(range(600)), list(range(600, 700)), []]
-        large = nested_plan(clients, 256, 1001)
-        small = nested_plan(clients, 16, 1001)
+        large = reference_plan(clients, 1, 512)
+        small = reference_plan(clients, 1, 16)
         for k in (0, 1):
             np.testing.assert_array_equal(small["indices"][small["owners"] == k], large["indices"][large["owners"] == k][:16])
-        self.assertNotEqual(large["indices"].tolist(), nested_plan(clients, 256, 1002)["indices"].tolist())
+        self.assertNotEqual(large["indices"].tolist(), reference_plan(clients, 2, 512)["indices"].tolist())
         self.assertAlmostEqual(small["q"].sum(), 1.)
         for k in (0, 1):
             self.assertAlmostEqual(small["q"][small["owners"] == k].sum(), len(clients[k]) / 700)
@@ -159,10 +160,13 @@ class ExperimentTests(unittest.TestCase):
     def test_recipe_commands_parse_and_have_expected_training_counts(self):
         root = Path(__file__).resolve().parents[1]
         args = SimpleNamespace(output="runs/reproduction", data="data/cifar", places_data="data/places",
+                 dataset=None, imagenet_data="data/imagenet", imagenet_class_map="classes.json",
+                 imagenet_train_list="train.txt", imagenet_test_list="test.txt", fedyoyo_dir="cache/fedyoyo",
                  places_train_list="data/places/train.txt", places_test_list="data/places/test.txt",
                  model_cache="cache/models", device="cpu", workers=0, download=False, stage="all")
-        expected = dict(main=14, heterogeneity=9, ablation=3, imbalance=15, lambda_=4, interventions=3, pareto=3,
-                        training_deployment=2, centralized=2, reference_budget=1)
+        expected = dict(main=18, heterogeneity=12, ablation=4, imbalance=18, lambda_=4, interventions=3, pareto=3,
+                        training_deployment=4, centralized=2, reference_budget=21, matched_budget=3, post_training=6,
+                        suppression=2)
         for name, count in expected.items():
             filename = "lambda" if name == "lambda_" else name
             plan = commands(json.loads((root / f"experiments/{filename}.json").read_text()), args)
@@ -197,7 +201,7 @@ class ExperimentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             run = Path(root) / "synthetic"
             write_json(run / "split.json", {})
-            write_json(run / "protocol.json", dict(protocol={}, dataset="cifar100", seed=42))
+            write_json(run / "protocol.json", dict(protocol={"calibration": "MC + AG + SR"}, dataset="cifar100", seed=42))
             base = run / "FedAvg/studies/lambda"
             write_json(base / "protocol.json", {"synthetic": True})
             (run / "FedAvg/round_100.pt").write_text("Synthetic file-presence fixture, not a checkpoint.")

@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader, Subset
 from .baselines import (adam_initial, aggregate_fair, client_log_prior, fedadam,
                         freeze_a, local_la_loss, weighted_factors)
 from .fedgrab import ClientControllers
+from . import fedyoyo
 from .io import save_checkpoint, write_rows
 from .model import frozen_block
 from .protection import purified_backward, temperature_kl
@@ -45,6 +46,9 @@ def train(experiment):
                    for direction in ("upload", "download")])
     state = experiment.initial
     server = adam_initial(state) if args.method == "FedAdam" else {}
+    yoyo = args.method == "FedYoYo"
+    if yoyo:
+        server["effective"] = torch.zeros(len(experiment.classes))
     history = []
     if latest.exists():
         if not args.resume:
@@ -71,6 +75,8 @@ def train(experiment):
         images_seen, steps, loss_sum, conflicts = 0, 0, 0., 0
         experiment.synchronize()
         start = time.perf_counter()
+        if yoyo:
+            server["effective"], prior = fedyoyo.round_prior(experiment, state, selected, round_id, server["effective"])
         for client in ([None] if central else selected):
             seed = args.seed + 1000 * round_id + (0 if client is None else client)
             seed_all(seed)
@@ -87,16 +93,31 @@ def train(experiment):
                                     num_workers=args.workers, pin_memory=experiment.device.type == "cuda",
                                     generator=torch.Generator().manual_seed(seed))
             else:
-                loader = DataLoader(Subset(experiment.data, ids), batch_size=32, shuffle=True,
+                if yoyo:
+                    data = fedyoyo.TwoViews(experiment.data, ids, seed, args.dataset, args.fedyoyo_dir)
+                    local_prior = prior.clone()
+                    frequency = torch.tensor(experiment.split["client_class_counts"][client],
+                                             dtype=torch.float32, device=experiment.device)
+                    frequency /= frequency.sum()
+                else:
+                    data = Subset(experiment.data, ids)
+                loader = DataLoader(data, batch_size=32, shuffle=True,
                                     num_workers=args.workers, pin_memory=experiment.device.type == "cuda",
                                     drop_last=False, generator=torch.Generator().manual_seed(seed))
             optimizer = torch.optim.SGD(params, lr=learning_rate(round_id), momentum=.9, weight_decay=5e-4)
-            for images, labels in loader:
+            for batch in loader:
+                if yoyo:
+                    weak, strong, labels = batch
+                    images = torch.cat([weak, strong])
+                else:
+                    images, labels = batch
                 images, labels = images.to(experiment.device), labels.to(experiment.device)
                 stem = model.prefix(images)
                 optimizer.zero_grad(set_to_none=True)
                 logits, _ = model(stem)
-                if controllers:
+                if yoyo:
+                    task, local_prior = fedyoyo.local_objective(logits, labels, local_prior, frequency, round_id)
+                elif controllers:
                     task = controllers.loss(client, logits, labels)
                 elif args.method == "Fed-LIFT":
                     task = local_la_loss(logits, labels, logpriors[client])
@@ -141,7 +162,10 @@ def train(experiment):
                    trainable_parameters=sum(p.numel() for p in params),
                    upload_bytes=0 if central else factor_bytes * len(selected),
                    download_bytes=0 if central else factor_bytes * len(selected),
-                   full_state_bytes_per_client=state_bytes)
+                   full_state_bytes_per_client=state_bytes,
+                   prior_bytes_per_direction=len(selected) * len(experiment.classes) * 4 if yoyo else 0,
+                   feature_images=2 * images_seen if yoyo else 0,
+                   training_view_images=images_seen * (2 if yoyo else 1))
         history.append(row)
         saved = dict(round=round_id, state=state, server=server, history=history, signature=signature)
         if controllers:

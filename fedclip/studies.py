@@ -10,43 +10,32 @@ from torch.utils.data import DataLoader
 from .ablation_weights import energy, fit, match
 from .analysis import associations, diagnostics, prediction_states
 from .architecture import updates
-from .calibration import collect_moments, load_final
-from .evaluation import metrics
+from .calibration import encoder_for, fit_draw, load_calibration, load_final
+from .evaluation import COMPONENTS, metrics, read_evaluation
+from .federated_moments import DRAWS, keep
 from .io import save_arrays, sha256, write_json, write_rows
 from .lambda_weights import LAMBDAS, lambda_weights
-from .moments import CachedVisual, SITE_NAMES, g1_weights, sample_reference
+from .moments import SITE_NAMES
 
 
 def calibrated_inputs(experiment):
     checkpoint, state = load_final(experiment)
-    path = experiment.folder(experiment.args.method) / "calibration"
-    protocol = json.loads((path / "protocol.json").read_text(encoding="utf-8"))
-    if (protocol["training_checkpoint"] != sha256(checkpoint)
-            or protocol["signature"] != experiment.signature(experiment.args.method)):
-        raise ValueError("Run calibration for this checkpoint and source first.")
-    with np.load(path / "moments.npz") as source, np.load(path / "weights.npz") as frozen:
-        moments = {key: source[key].copy() for key in ("M", "mu", "S")}
-        weights = frozen["weights"].copy()
-    np.testing.assert_array_equal(g1_weights(moments["M"], moments["S"]), weights)
-    return checkpoint, state, moments, weights
+    fit = load_calibration(experiment, checkpoint)[0]
+    return checkpoint, state, fit, fit["weights"]
 
 
 def prepare_output(experiment, study, checkpoint, settings):
     out = experiment.folder(experiment.args.method) / "studies" / study
     out.mkdir(parents=True, exist_ok=True)
     signature = dict(study=study, training_checkpoint=sha256(checkpoint),
+                     calibration=sha256(checkpoint.parent / "calibration/protocol.json"),
+                     test_list=sha256(experiment.args.test_list) if experiment.args.dataset != "cifar100" else None,
                      signature=experiment.signature(experiment.args.method), settings=settings)
     path = out / "protocol.json"
     if path.exists() and json.loads(path.read_text(encoding="utf-8")) != signature:
         raise ValueError("Study settings or inputs changed; use another output directory.")
     write_json(path, signature)
     return out
-
-
-def encoder_for(experiment, state):
-    experiment.model.eval()
-    return CachedVisual(experiment.model.visual, experiment.model.text_features,
-                        {key: value.to(experiment.device) for key, value in updates(state).items()})
 
 
 @torch.no_grad()
@@ -115,8 +104,28 @@ def evaluate_vectors(experiment, encoder, vectors, out, metadata=None):
 
 
 def ablation(experiment, checkpoint, state, moments, frozen):
-    out = prepare_output(experiment, "ablation", checkpoint, dict(seeds=[42, 43, 44], data_seed=42, permutations=20))
-    vectors, sites, audits = fit(experiment.args.seed, moments["M"], moments["S"], frozen)
+    """Use the same measured predictions as the main comparisons for Table 3."""
+    out = prepare_output(experiment, "ablation", checkpoint, dict(draws=list(DRAWS), variants=COMPONENTS))
+    _, detail = read_evaluation(checkpoint.parent)
+    keys = {name: variant for variant, name in COMPONENTS.items()}
+    keys["Unedited-GM"] = "GM"
+    rows = []
+    for row in detail:
+        if row["deployment"] in keys:
+            variant = keys[row["deployment"]]
+            rows.append(dict(condition=variant + ("_r" + row["draw"] if row["draw"] else ""),
+                             variant=variant, **row))
+    wanted = {"GM"} | {f"{key}_r{draw}" for key in COMPONENTS for draw in DRAWS}
+    if len(rows) != len(wanted) or {r["condition"] for r in rows} != wanted:
+        raise ValueError("The component ablation requires all five paired reference draws.")
+    write_rows(out / "results.csv", rows)
+    return rows
+
+
+def matched_budget(experiment, checkpoint, state, moments, frozen):
+    out = prepare_output(experiment, "matched-budget", checkpoint,
+                         dict(seeds=[42, 43, 44], data_seed=42, draw=0, permutations=20))
+    vectors, sites, audits = fit(experiment.args.seed, moments["M"], np.diag(moments["e"]), frozen)
     write_rows(out / "budget_audit.csv", audits)
     write_rows(out / "ablation_sites.csv", sites)
     # Feasibility failures stay in the audit and cannot silently produce a complete table.
@@ -128,14 +137,15 @@ def ablation(experiment, checkpoint, state, moments, frozen):
 
 
 def sensitivity(experiment, checkpoint, state, moments, frozen):
-    out = prepare_output(experiment, "lambda", checkpoint, dict(lambdas=list(LAMBDAS)))
-    vectors = {"Zero-Shot": np.zeros(36), "GM": np.ones(36)}
+    out = prepare_output(experiment, "lambda", checkpoint, dict(lambdas=list(LAMBDAS), draw=0))
+    vectors = {"Zero-Shot": np.zeros(36), "GM": np.ones(36), "Ours": frozen}
     metadata = {}
     for strength in LAMBDAS:
         name = f"lambda_{strength:g}"
-        vectors[name] = lambda_weights(moments["M"], moments["S"], strength)
+        vectors[name] = lambda_weights(moments["M"], np.diag(moments["e"]), strength)
         metadata[name] = {"lambda": strength}
-    np.testing.assert_allclose(vectors["lambda_1"], frozen, rtol=0, atol=1e-14)
+    for label, factor in (("HalfGate", .5), ("DoubleGate", 2.)):
+        vectors[label] = keep(moments["b"], moments["e"], factor * moments["gate"])
     return evaluate_vectors(experiment, encoder_for(experiment, state), vectors, out, metadata)
 
 
@@ -165,7 +175,7 @@ def depth(experiment, checkpoint, state, moments, frozen):
 def interventions(experiment, checkpoint, state, moments, frozen):
     out = prepare_output(experiment, "interventions", checkpoint, dict(single_modules=36, depth_bands=True, v_boundaries=list(range(1, 13))))
     vectors = intervention_vectors(frozen)
-    e = np.diag(moments["S"])
+    e = moments["e"]
     uniform, _, _, reason = match(e, np.ones(36), energy(e, frozen))
     if reason:
         raise ValueError(reason)
@@ -193,7 +203,7 @@ def interventions(experiment, checkpoint, state, moments, frozen):
 def pareto_vectors(frozen, full_lines_zero=False):
     ramp = np.repeat(np.linspace(0., 1., 12), 3)
     directions = {"WiSE-FT": np.ones(36), "WiSE-LiNeS": .5 + .5 * ramp,
-                  "WiSE-G1-P": frozen, "WiSE-LiNeS-zero": ramp}
+                  "WiSE-G1-P+": frozen, "WiSE-LiNeS-zero": ramp}
     vectors = {"Zero-Shot": np.zeros(36), "GM": np.ones(36)}
     metadata = {}
     for family, direction in directions.items():
@@ -212,52 +222,35 @@ def pareto(experiment, checkpoint, state, moments, frozen):
     return evaluate_vectors(experiment, encoder_for(experiment, state), vectors, out, meta)
 
 
-def nested_plan(clients, cap, seed, maximum=256):
-    pool = sample_reference(clients, maximum, seed)
-    indices, owners, q, m = [], [], [], []
-    for k, n in enumerate(pool["n"]):
-        chosen = pool["indices"][pool["owners"] == k][:cap]
-        indices.extend(chosen.tolist())
-        owners.extend([k] * len(chosen))
-        m.append(len(chosen))
-        if len(chosen):
-            q.extend([pool["p"][k] / len(chosen)] * len(chosen))
-    return dict(indices=np.asarray(indices, dtype=np.int64), owners=np.asarray(owners, dtype=np.int64),
-                q=np.asarray(q), n=pool["n"], m=np.asarray(m, dtype=np.int64), p=pool["p"])
-
-
 def reference_budget(experiment, checkpoint, state, moments, frozen):
-    caps, seeds = [16, 32, 64, 128, 256], [1001, 1002, 1003, 1004, 1005]
-    out = prepare_output(experiment, "reference-budget", checkpoint, dict(caps=caps, reference_seeds=seeds,
-                         sampling="independent per repeat, nested within repeat", response_reuse=False))
+    caps = [16, 32, 64, 128, 256, 512] if experiment.args.method == "FedAvg" else [32, 64, 256]
+    out = prepare_output(experiment, "reference-budget", checkpoint, dict(caps=caps, draws=list(DRAWS),
+                         sampling="nested within draw", response_reuse=False))
     vectors = {"Zero-Shot": np.zeros(36), "GM": np.ones(36)}
     metadata, costs = {}, []
-    for seed in seeds:
+    encoder = encoder_for(experiment, state)
+    for draw in DRAWS:
+        paired = {}
         for cap in caps:
-            key = f"cap{cap}_reference{seed}"
+            key = f"cap{cap}_r{draw}"
             dest = out / key
-            dest.mkdir(exist_ok=True)
-            plan = nested_plan(experiment.split["clients"], cap, seed)
+            plan, measured, merged, traffic, timing = fit_draw(experiment, encoder, draw, cap)
+            del merged
             save_arrays(dest / "reference_plan.npz", **plan)
-            enc, local_moments, _, local, seconds = collect_moments(experiment, state, plan)
-            tick = time.perf_counter()
-            weights = g1_weights(local_moments["M"], local_moments["S"])
-            merged = enc.merge(weights)
-            experiment.synchronize()
-            fit_merge = time.perf_counter() - tick
-            del merged, enc
-            save_arrays(dest / "moments.npz", **local_moments)
-            vectors[key] = weights
-            metadata[key] = dict(cap=cap, reference_seed=seed)
-            Mk, muk, Sk = local
-            payload = sum(Mk[k].nbytes + muk[k].nbytes + Sk[k][np.triu_indices(36)].nbytes
-                          for k, n in enumerate(plan["n"]) if n)
-            costs.append(dict(condition=key, cap=cap, reference_seed=seed, reference_images=len(plan["indices"]),
-                              reference_seconds=seconds, fit_merge_seconds=fit_merge,
-                              calibration_seconds=seconds + fit_merge, numeric_upload_bytes=payload,
-                              timing_scope="resident model; fresh image read, preprocessing, responses, moments, fit and merge; test excluded"))
+            save_arrays(dest / "fit.npz", **measured)
+            vectors[key] = measured["weights"]
+            paired[cap] = measured
+            metadata[key] = dict(cap=cap, draw=draw, gate=measured["gate"])
+            costs.append(dict(condition=key, cap=cap, draw=draw, reference_images=len(plan["indices"]),
+                              numeric_upload_bytes=sum(r["numeric_uplink"] for r in traffic),
+                              numeric_download_bytes=sum(r["phase1_download"] for r in traffic), **timing))
             write_rows(out / "calibration_cost.csv", costs)
-    rows = evaluate_vectors(experiment, encoder_for(experiment, state), vectors, out, metadata)
+        for response_cap, gate_cap in ((32, 256), (256, 32)):
+            source = paired[response_cap]
+            key = f"M{response_cap}G{gate_cap}_r{draw}"
+            vectors[key] = keep(source["b"], source["e"], paired[gate_cap]["gate"])
+            metadata[key] = dict(draw=draw, response_cap=response_cap, gate_cap=gate_cap)
+    rows = evaluate_vectors(experiment, encoder, vectors, out, metadata)
     summary = []
     for cap in caps:
         cases = [r for r in rows if r.get("cap") == cap]
@@ -271,10 +264,18 @@ def reference_budget(experiment, checkpoint, state, moments, frozen):
     return rows
 
 
+def suppression(experiment, checkpoint, state, moments, frozen):
+    from .suppression import run
+
+    out = prepare_output(experiment, "suppression", checkpoint,
+                         dict(draws=list(DRAWS), blocks=[9, 10, 11, 12], projection="V"))
+    return run(experiment, encoder_for(experiment, state), out)
+
+
 def execute(experiment, action):
     inputs = calibrated_inputs(experiment)
-    functions = {"ablation": ablation, "lambda": sensitivity, "interventions": interventions, "depth": depth,
-                 "pareto": pareto, "reference-budget": reference_budget}
+    functions = {"ablation": ablation, "matched-budget": matched_budget, "lambda": sensitivity, "interventions": interventions, "depth": depth,
+                 "pareto": pareto, "reference-budget": reference_budget, "suppression": suppression}
     out = experiment.folder(experiment.args.method) / "studies" / action
     (out / "complete.json").unlink(missing_ok=True)
     with torch.no_grad():

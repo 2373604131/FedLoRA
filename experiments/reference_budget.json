@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "name": "Fixed-checkpoint reference-budget protocol",
-  "datasets": ["cifar100"],
+  "name": "Paired reference caps and gate swaps across seven trainers",
+  "datasets": ["cifar100", "places", "imagenet"],
   "seeds": [42],
   "data_seed": 42,
   "concentrations": [0.5],
   "imbalances": [100],
-  "methods": ["FedAvg"],
+  "methods": ["FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedYoYo", "FedPuReL_GM", "FedAdam"],
   "studies": ["reference-budget"]
 }

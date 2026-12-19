@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Training-time versus deployment-time deep-V removal",
-  "datasets": ["cifar100"],
+  "datasets": ["cifar100", "places"],
   "seeds": [42],
   "data_seed": 42,
   "concentrations": [0.5],

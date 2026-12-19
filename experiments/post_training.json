@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "Table 2, FedAvg and extended FedAdam deployment comparisons",
+  "datasets": ["cifar100", "places", "imagenet"],
+  "seeds": [42],
+  "data_seed": 42,
+  "concentrations": [0.5],
+  "imbalances": [100],
+  "methods": ["FedAvg", "FedAdam"],
+  "studies": []
+}

@@ -1,185 +1,187 @@
-# Experiment reproduction guide
+# Reproducing the experiments
 
-Run commands from the repository root after installing `requirements.txt`. The
-recipes contain only settings, not measured results. No archived report,
-checkpoint, private cluster account, or internal approval file is required.
+Install the environment and prepare the images as described in the
+[README](../README.md). The [protocol](protocol.md) defines the model, sampling
+and metrics. All commands below run from the repository root.
 
-## Coverage and commands
-
-| Recipe | Scope | Required training |
-| --- | --- | --- |
-| `main.json` | CIFAR-100-LT / Places-LT, seven backbones and fixed deployments | 14 runs |
-| `heterogeneity.json` | CIFAR Dirichlet 1.0, 0.5, 0.1 | FedAvg, LoRA-FAIR, FedPuReL_GM per concentration |
-| `ablation.json` | GM, UNI, LYR, MAG, SHF, Ours; fixed CIFAR split | FedAvg seeds 42, 43, 44 |
-| `imbalance.json` | CIFAR IF 1, 50, 100, 200, 500 | FedAvg, LoRA-FAIR, FedPuReL_GM per IF |
-| `lambda.json` | λ = 0, 0.25, 0.5, 1, 2, 4 | Fed-GraB* / FedPuReL_GM on two datasets |
-| `interventions.json` | 36 single-module removals, V depth scans, matched UNI, gain decomposition | Reuses the three ablation backbones |
-| `training_deployment.json` | Full training versus disabling layers 9–12 V during training; post-training depth interventions | Two CIFAR FedAvg runs |
-| `centralized.json` | Same per-round sample union and minibatch sizes in centralized/federated training, Dir 1.0 | Two CIFAR FedAvg runs |
-| `pareto.json` | Head–Tail interpolation curves | CIFAR FedAvg / LoRA-FAIR, Places FedAvg |
-| `reference_budget.json` | Caps 16, 32, 64, 128, 256; five independent reference draws | One fixed CIFAR FedAvg checkpoint |
-
-All runs have 100 rounds. Counts in the last column describe independent model
-configurations; recipes reuse the same case directory where settings coincide.
-`reference_budget.json` implements the prescribed supplemental budget design; it
-does not represent a previously completed benchmark or supply measured values.
-
-For each recipe, inspect the plan and then execute:
+## Tables 1–3
 
 ```bash
-python -m fedclip.reproduce experiments/main.json
+python -m fedclip.assets imagenet
+python -m fedclip.assets fedyoyo
 python -m fedclip.reproduce experiments/main.json --download --execute
-python -m fedclip.reproduce experiments/heterogeneity.json --download --execute
+python -m fedclip.reproduce experiments/post_training.json --download --execute
 python -m fedclip.reproduce experiments/ablation.json --download --execute
-python -m fedclip.reproduce experiments/imbalance.json --download --execute
-python -m fedclip.reproduce experiments/lambda.json --download --execute
-python -m fedclip.reproduce experiments/interventions.json --download --execute
-python -m fedclip.reproduce experiments/training_deployment.json --download --execute
-python -m fedclip.reproduce experiments/centralized.json --download --execute
-python -m fedclip.reproduce experiments/pareto.json --download --execute
-python -m fedclip.reproduce experiments/reference_budget.json --download --execute
-```
-
-For recipes containing Places-LT, supply its files if they are not in the defaults:
-
-```bash
-python -m fedclip.reproduce experiments/lambda.json --places-data data/places --places-train-list data/places/Places_LT_train.txt --places-test-list data/places/Places_LT_test.txt --execute
-```
-
-All recipes accept `--output`, `--data`, `--model-cache`, `--device`, and
-`--workers`. `--stage train` resumes training without automatically evaluating;
-`--stage ablation`, `--stage lambda`, etc. run a single study after preparation,
-training and calibration are complete. A failed command stops the queue.
-
-Fixed evaluations include both LiNeS 0.5→1 (`LiNeS`) and 0→1 (`LiNeS-0to1`).
-The latter preserves the comparator used by the Dir 1.0 / 0.1 heterogeneity
-experiments. The reported rule must be identified explicitly when comparing rows.
-
-## Six-row ablation
-
-Training seeds are **42, 43, 44**, while the data seed stays **42**. The
-initialization and participant sequence vary with the training seed; class
-subsampling and client membership do not. The reference plan is fixed at up to
-256 images per client with `RandomState(42 + client_id)`.
-
-Let `b_s = ||M[:,s]||²`, `e_s = S[s,s]`, and `r_s = b_s/e_s` with the declared
-zero-energy handling. The control shrinkage scores are:
-
-| Variant | Definition |
-| --- | --- |
-| GM | Original endpoint, w=1 |
-| UNI | Same shrinkage score for every module |
-| LYR | Per-layer sum(b)/sum(e), shared across Q/K/V |
-| MAG | e/mean(e) |
-| SHF | Permute r within Q, K and V independently across 12 layers |
-| Ours | Frozen module G1-P weights |
-
-UNI/LYR/MAG/SHF use `w=1-min(1,c*r)`. The nonnegative scalar c matches
-`sum_s e_s*(1-w_s)²` to Ours, with relative tolerance 1e-8. This is the
-independent-module response budget, not the nonlinear joint model displacement.
-Unreachable budgets are recorded and prevent a complete summary.
-
-SHF uses 20 permutations per training seed, with `RandomState(1000+j)` for
-j=0..19, drawing Q, K, V permutations in that order. Each merged model is
-evaluated separately. The report first averages permutations within each
-training seed, then reports the mean and sample standard deviation (ddof=1)
-across the three training seeds. It also writes paired control-minus-Ours
-differences. Missing seeds or permutations fail the complete-table check.
-
-## IF, lambda and depth controls
-
-IF100 reproduces the original 500-to-5 class counts. Other long-tail settings use
-`int(500*(1/IF)**(c/99))`. IF1 uses **108 images per class**, approximately matching
-the long-tail sample budget. Nominal IF200 has an effective maximum/minimum ratio
-of 250 after flooring. Sample totals are 10,800 / 12,608 / 10,847 / 9,502 / 8,155
-for the five IF settings. Keep the original floor-based Dirichlet boundaries,
-including singleton-class assignment, and fixed class-ID Head/Middle/Tail bands.
-
-For lambda sensitivity, let `v=e-b`. The rule is `w=v/(v+lambda*b)` with the
-original zero-energy handling and clipping. Lambda 0 gives w=1; lambda 1 is the
-main G1-P rule. All declared values are evaluated; test scores do not choose a
-lambda for the main method.
-
-`--disable-deep-v` bypasses both the V adapter and its input dropout in layers
-9–12 and excludes its factors from optimization. The inactive slots are retained
-in checkpoints, with B identically zero. The control transmits the full factor
-state in the simulator; do not infer a communication saving from its lower
-trainable-parameter count. This diagnostic intervention is distinct from the
-automatic G1-P formula.
-
-`--mode central` shuffles the selected clients' image union once per round, then
-slices it by the exact ordered list of their original minibatch sizes. Thus the
-sample presentations, SGD updates and round LR schedule match the federated
-control. Momentum resets per virtual round. Centralized training has no simulated
-client/server communication.
-
-## Mechanism, tradeoff and budget analyses
-
-`interventions` evaluates every single Q/K/V module removal on the full test
-split, plus shallow/middle/deep V removals and V boundary scans. It writes module
-responses, update norms, signed head–tail projections and real ΔAll/ΔHead/ΔTail.
-Spearman associations include all modules, V-only, and the set excluding 12V.
-These are descriptive associations, not independent training replicates.
-
-GM/UNI/Ours predictions are paired with zero-shot predictions. All eight
-correctness states are saved. Gains use class-balanced group denominators and
-verify the identity `ΔAcc=100*(p101+p001-p110-p010)`. Cross-group Tail→Head and
-Head→Tail error rates use all true samples of the corresponding group.
-
-Head–Tail curves use beta=0,0.1,...,1 for uniform WiSE-FT, WiSE-FT times the
-LiNeS 0.5→1 direction, and WiSE-FT times frozen G1-P. The supplementary LiNeS
-0→1 direction uses the full grid on CIFAR FedAvg and only beta=1 in the other
-two panels, matching the declared study. `--study-variant extended` exposes
-the complete secondary curve explicitly.
-
-The reference-budget runner declares reference seeds **1001–1005**. Each repeat
-draws a fresh maximum-256 pool from each client's complete training indices;
-smaller budgets use nested prefixes of that pool. Every budget recomputes fresh
-responses, with population weights n_k/N, and saves its sampling plan. It reports
-mean/SD across reference draws at a fixed trained checkpoint. Calibration timing
-includes fresh image reading, preprocessing, responses, statistics, fit and merge
-with the model already resident; test evaluation and model loading are separate.
-No cached subset timing is substituted for a real response pass.
-
-## Summaries and figures
-
-```bash
 python -m fedclip.report --input runs/reproduction --output runs/summary
 python -m fedclip.plot --input runs/summary --output figures
 ```
 
-The summary includes main results, ablation per-seed / mean-SD / paired tables,
-lambda and IF measurements, module diagnostics, gain decompositions, budget
-tables, and time/communication records when corresponding runs exist. Balancedness
-uses FP64 class accuracies in [0,1], sigma=0.01, and all ordered class pairs,
-including the diagonal; this is the declared evaluation convention, not an
-assertion about an upstream default.
+The first two commands prepare public metadata and augmentation code.
+Places-LT and ImageNet images must already be available. Remove `--execute`
+to print the plan. To run only the CIFAR component experiment, use
 
-Studies enter the aggregate report only after their completion record has been
-written. An interrupted study can reuse its checked prediction caches on rerun.
+```bash
+python -m fedclip.reproduce experiments/ablation.json --dataset cifar100 --download --execute
+```
 
-The plotting command creates only plots supported by available generated tables:
-ablation, lambda, IF curves, depth scans, training controls, Head–Tail trajectories, module diagnostics, gain
-decomposition, module-weight heatmaps, and reference-budget figures. Exports are
-PDF/SVG/PNG. Diagnostic plots and all outputs remain ignored by Git.
+| Recipe | Training cases | Summary |
+| --- | --- | --- |
+| `main.json` | Six methods × three datasets, seed 42 | `table1.csv` |
+| `post_training.json` | FedAvg and FedAdam × three datasets, seed 42 | `table2.csv`, `table2_extended.csv` |
+| `ablation.json` | FedAvg on CIFAR-100-LT with seeds 42/43/44 and Places-LT with seed 42 | `table3.csv`, `table3_per_seed.csv`, `table3_paired.csv` |
 
-Communication figures are logical numerical payloads in a local simulation, not
-measured network traffic. FFA-LoRA's trainable B payload is counted separately
-from the full checkpoint state; the Fed-GraB* prior has a separate one-time
-upload/broadcast record. G1-P records FP64 M, mu and upper(S) client payloads.
+Table 1 pairs each unedited model with its calibrated version. The six
+training methods are FedAvg, FFA-LoRA, LoRA-FAIR, Fed-GraB*, FedYoYo and
+FedPuReL GM. A zero-shot reference is taken from the FedAvg run. Table 2 uses
+the same FedAvg checkpoint for the original model, WiSE-FT 0.5, LiNeS 0.5→1,
+MonoSoup Auto and G1-P+. The extended comparison also includes FedAdam.
 
-## Validation status
+The tables use measurements generated by the selected runs. In particular,
+Places-LT comparisons use a matched seed-42 FedAvg checkpoint. A separately
+reported multi-seed aggregate has no corresponding per-seed inputs in this
+release and is not substituted for a measured row.
 
-The supplement has automated protocol/math tests and synthetic end-to-end
-checks: 20 unit checks, a tiny-model three-seed ablation pipeline, and real CLIP
-GPU execution on 12 synthetic images for two training rounds and the analysis
-stages. CPU checks used PyTorch 2.11; the GPU check used PyTorch 2.10. These are
-execution checks, not validation under the pinned PyTorch 2.6 benchmark environment.
-Complete 100-round dataset experiments and equality with the paper's
-reported numbers have **not** been rerun for this packaging change. A script's
-presence, passing tests, and an original experiment result are different forms of
-evidence; no benchmark outcome is inferred from the synthetic checks.
+## Component ablation
 
-Protocol and source signatures prevent mixing runs. Use a new output directory
-when upgrading from a different source revision; retain that revision to resume
-its old checkpoints.
+The data seed stays at 42. Training seeds control initialization, participant
+selection, minibatches, augmentation and dropout. Every variant uses the same
+reference images within each draw. Each checkpoint is evaluated five times
+for each calibration variant. The unedited GM is evaluated once.
+
+| ID | CLI output | Retention | Gate | Semantic reweighting |
+| --- | --- | --- | --- | --- |
+| GM | `Unedited-GM` | All updates intact | — | — |
+| A1 | `Shared-Fixed` | One coefficient | 1 | Off |
+| A2 | `Shared-AG` | One coefficient | 2 KL on raw predictions | Off |
+| B1 | `G1-P` | Per module | 1 | Off |
+| B2 | `No-SR` | Per module | 2 KL on raw predictions | Off |
+| B3 | `G1-P+` | Per module | 2 KL on reweighted predictions | On |
+
+The common coefficient is `sum(v) / sum(v + λ b)`, with a zero-denominator
+fallback of 1. B1−A1 and B2−A2 isolate module calibration. B2−B1 changes
+the gate, while B3−B2 isolates semantic reweighting. The report averages draws
+within each training seed before computing equal-weight means and sample SD
+across training seeds. A single training seed has no training SD. Incomplete or
+duplicated ablation draws and seeds are rejected. The `ablation` stage reads
+the matched predictions measured by `evaluate`.
+
+## Additional experiments
+
+Use `python -m fedclip.reproduce experiments/NAME.json --download --execute`
+with a recipe from the following table.
+
+| Recipe name | Scope |
+| --- | --- |
+| `heterogeneity` | CIFAR IF100 with Dirichlet 1.0, 0.5, 0.1, 0.05 |
+| `imbalance` | CIFAR with nominal IF 1, 20, 50, 100, 200, 500 at Dirichlet 0.5 |
+| `reference_budget` | All three datasets, six main methods plus FedAdam, five paired reference draws |
+| `matched_budget` | CIFAR FedAvg, training seeds 42/43/44, uniform, layer, magnitude and shuffled shrinkage |
+| `interventions` | 36 individual removals, V depth scans and gain decomposition on the three CIFAR FedAvg seeds |
+| `suppression` | CIFAR FedAvg and FedYoYo, matched suppression of shared and image-dependent responses in V blocks 9–12 |
+| `training_deployment` | CIFAR and Places FedAvg with and without V adapters in blocks 9–12 during training |
+| `centralized` | CIFAR FedAvg, matched centralized and federated minibatch budgets at Dirichlet 1.0 |
+| `lambda` | Absolute and relative gate sensitivity on CIFAR and Places for Fed-GraB* and FedPuReL GM |
+| `pareto` | Interpolation curves on CIFAR FedAvg, CIFAR LoRA-FAIR and Places FedAvg |
+
+The heterogeneity and IF scans use FedAvg, LoRA-FAIR and FedPuReL GM.
+Their dedicated summary files use draw 0. The full draw records remain in
+`draw_metrics.csv`. The IF1 control uses 108 images per class. Other settings
+use `int(500 * (1/IF) ** (c/99))`. Flooring makes nominal IF200 an effective
+ratio of 250. The CIFAR Head/Middle/Tail index bands stay fixed even at IF1.
+
+Reference caps are 32, 64 and 256 for all trainers. FedAvg also uses 16,
+128 and 512. Smaller caps use prefixes of the same per-client pool. Each cap
+gets a fresh response pass. `M32G256` and `M256G32` swap the reference budgets
+for the moment and gate estimates. The report separates variation across
+reference draws from variation across trained models.
+
+The matched-budget study uses the full method on draw 0 as its target.
+Controls match `sum(e * (1-w)**2)` to relative tolerance 1e-8. UNI uses a
+constant score, LYR uses the ratio of summed shared and total energies per
+block, and MAG uses normalized response energy. SHF permutes the full method's
+shrinkage within Q, K and V separately, using `RandomState(1000+j)` for
+j = 0 through 19. Twenty SHF scores are averaged within each training seed.
+Matching this diagonal energy alone does not guarantee equal model displacement.
+
+The training-deletion control bypasses the specified V adapters and their
+dropout, freezes both factors and retains zero B slots. The deployment control
+removes the same updates from a fully trained model. Centralized training
+shuffles the union of participating samples once per round and preserves the
+ordered minibatch sizes and learning-rate schedule. Momentum resets per round.
+
+The lambda sweep uses 0, 0.25, 0.5, 1, 2 and 4, plus half and twice the fitted
+gate. Interpolation uses β from 0 to 1 in steps of 0.1 for uniform scaling,
+LiNeS 0.5→1 and the fitted G1-P+ direction. The secondary LiNeS 0→1 direction
+uses the full grid for CIFAR FedAvg and β = 1 elsewhere. These single-draw
+diagnostics use draw 0.
+
+## Deep V analysis
+
+The main evaluation records the mean head minus tail projection of the
+leave-one-out responses of V in blocks 9–12. The projection uses cosine
+units, undoing the normalization by √C. A second measurement subtracts the
+tail-to-head error rate of the model without these four updates from that
+of the full GM. The two quantities are averaged over the five reference draws
+for each dataset and trainer. The error rate comparison is fixed for a given
+checkpoint.
+
+To add the matched suppression curves to the direction panel after the main
+experiment, run
+
+```bash
+python -m fedclip.reproduce experiments/suppression.json --stage suppression --execute
+python -m fedclip.report --input runs/reproduction --output runs/summary
+python -m fedclip.plot --input runs/summary --output figures
+```
+
+Omit `--stage suppression` to run the two CIFAR jobs from scratch. The study
+measures the joint response with all four V updates removed in one forward
+pass. It also measures the four individual responses. Split each centered
+cosine change into its population-weighted reference mean and its residual.
+Scale each component to the smaller of their two reference RMS values before
+opening the test split. Suppress each component separately in score space.
+The joint sweep uses doses 0.25, 0.5, 0.75 and 1. The individual tests use 1.
+
+`rms_matching.csv` records the reference scales. `suppression.csv` contains
+per-draw scores and the unedited and joint-removal controls. For each tail
+image, `tail_margin_changes.csv` averages the full-dose changes in true-class
+margin over the five draws. The margin is the true-class score minus the
+largest competing score. The `deep_v_response` figure shows the distributions
+and the fraction of positive changes for each trainer. This analysis is an
+evaluation diagnostic and never changes the deployed model.
+
+## Outputs and reruns
+
+All recipes accept `--output`, `--device`, `--workers`, `--model-cache` and a
+`--dataset` filter. Configure the CIFAR root with `--data`. For the other sets
+use `--places-data`, `--places-train-list`, `--places-test-list`, or the
+corresponding `--imagenet-*` flags and `--imagenet-class-map`. Use
+`--fedyoyo-dir` for an existing pinned augmentation file's directory.
+
+Each recipe runs preparation, training, calibration, evaluation and any
+additional studies in order. When a matching checkpoint exists, training
+resumes automatically. Select `--stage train`, `--stage calibrate`,
+`--stage evaluate` or a study such as `--stage ablation` to rerun only that
+stage after its prerequisites. A failed command stops the queue.
+
+The report collects available runs. A dataset filter produces a subset of the
+tables. The summary manifest lists the number of records in each file.
+Diagnostic outputs include prediction-frequency bins, tail recovery grouped
+by zero-shot and unedited correctness, deep-V signed head–tail differences,
+and reference costs. Prediction bins use descending training frequency with
+stable class-ID tie breaks. The intervention study separately verifies the
+eight-state identity for class-balanced accuracy changes.
+
+`costs.csv` records simulated numerical traffic for one calibration draw and
+median calibration time across draws with the model resident. Training prior
+traffic is itemized separately. Timing excludes test evaluation and model
+loading. `fedclip.plot` exports PDF, SVG and PNG from the generated CSVs.
+Data, downloaded dependencies, checkpoints, predictions and figures are
+ignored by Git.
+
+## Validation scope
+
+Unit tests use synthetic data. Local verification also checks the reference
+sampler, gate, coefficient calculation and recorded predictions against
+archived runs. Full benchmark training and equality with every published
+number have not been revalidated in the packaged environment.

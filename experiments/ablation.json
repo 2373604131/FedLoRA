@@ -1,8 +1,9 @@
 {
   "version": 1,
-  "name": "CIFAR six-row matched-budget ablation",
-  "datasets": ["cifar100"],
+  "name": "Table 3, global or module retention, adaptive gate and semantic reweighting",
+  "datasets": ["cifar100", "places"],
   "seeds": [42, 43, 44],
+  "seeds_by_dataset": {"places": [42]},
   "data_seed": 42,
   "concentrations": [0.5],
   "imbalances": [100],

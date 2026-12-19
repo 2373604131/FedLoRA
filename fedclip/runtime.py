@@ -7,16 +7,19 @@ import torch
 from torch.nn import functional as F
 
 from .architecture import ARCH, BudgetCLIP
+from .federated_moments import CAP, DRAWS, POOL
 from .io import save_checkpoint, sha256, write_json
 from .partition import make_split, partition_existing, participation
 from .randomness import seed_all
 
 
-METHODS = ("FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedPuReL_GM", "Fed-LIFT", "FedAdam")
+MAIN_METHODS = ("FedAvg", "FFA-LoRA", "LoRA-FAIR", "Fed-GraB", "FedYoYo", "FedPuReL_GM")
+METHODS = MAIN_METHODS + ("FedAdam", "Fed-LIFT")
 PROTOCOL = dict(model="ViT-B/16", architecture=ARCH, rounds=100, clients=20,
                 first_round_clients=20, later_round_clients=8, batch_size=32,
                 local_epochs=1, momentum=.9, weight_decay=5e-4,
-                reference_seed=42, reference_per_client=256,
+                calibration="MC + AG + SR", reference_draws=list(DRAWS), reference_per_client=CAP,
+                reference_pool=POOL, reference_seed="1000 * draw + client_id",
                 prompt="a photo of a {}.", precision="float32", tf32=False)
 
 
@@ -55,8 +58,19 @@ class Experiment:
             self.reference_data = CIFAR100(args.data, train=True, download=False, transform=self.preprocess)
         else:
             if not args.train_list:
-                raise ValueError("Places-LT requires --train-list.")
-            self.data = PlacesList(args.data, args.train_list, transform)
+                raise ValueError("List-based datasets require --train-list.")
+            classes = None
+            if args.dataset == "imagenet":
+                if not args.class_map:
+                    raise ValueError("ImageNet-LT requires --class-map. Run python -m fedclip.assets imagenet first.")
+                mapping = json.loads(Path(args.class_map).read_text(encoding="utf-8"))
+                if [r["label"] for r in mapping] != list(range(1000)):
+                    raise ValueError("Expected 1,000 ordered ImageNet-LT labels.")
+                classes = [r["name"] for r in mapping]
+            self.data = PlacesList(args.data, args.train_list, transform, classes)
+            if args.dataset == "imagenet":
+                if any(Path(p).parent.name != mapping[y]["wnid"] for p, y in self.data.samples):
+                    raise ValueError("ImageNet-LT training labels do not match the CLIP synsets.")
             self.reference_data = PlacesList(args.data, args.train_list, self.preprocess, self.data.classes)
         self.classes = self.data.classes
         labels = np.asarray(self.data.targets)
@@ -66,6 +80,7 @@ class Experiment:
                         data_seed=self.data_seed, imbalance=args.imbalance if args.dataset == "cifar100" else None,
                         mode=args.mode, disable_deep_v=args.disable_deep_v,
                         concentration=args.concentration, classes=self.classes,
+                        train_list_sha256=sha256(args.train_list) if args.dataset != "cifar100" else None,
                         torch=str(torch.__version__), numpy=str(np.__version__))
         self.config_path = self.root / "protocol.json"
         if self.config_path.exists():
@@ -98,7 +113,10 @@ class Experiment:
         self.config = expected
         with torch.no_grad():
             prompts = [f'a photo of a {c.replace("_", " ").replace("/", " ")}.' for c in self.classes]
-            text = F.normalize(pretrained.encode_text(clip.tokenize(prompts).to(self.device)).float(), dim=-1)
+            step = 128 if len(prompts) > 365 else len(prompts)
+            text = torch.cat([F.normalize(pretrained.encode_text(
+                clip.tokenize(prompts[i:i + step]).to(self.device)).float(), dim=-1)
+                for i in range(0, len(prompts), step)])
         seed_all(args.seed)
         self.model = BudgetCLIP(pretrained.visual, text, pretrained.logit_scale.exp().detach(), ARCH, 1)
         self.model.to(self.device).float()
@@ -137,8 +155,13 @@ class Experiment:
             return CIFAR100(self.args.data, train=False, download=self.args.download, transform=self.preprocess)
         from .places import PlacesList
         if not self.args.test_list:
-            raise ValueError("Evaluation on Places-LT requires --test-list.")
-        return PlacesList(self.args.data, self.args.test_list, self.preprocess, self.classes)
+            raise ValueError("Evaluation on list-based datasets requires --test-list.")
+        test = PlacesList(self.args.data, self.args.test_list, self.preprocess, self.classes)
+        if self.args.dataset == "imagenet":
+            mapping = json.loads(Path(self.args.class_map).read_text(encoding="utf-8"))
+            if any(Path(p).parent.name != mapping[y]["wnid"] for p, y in test.samples):
+                raise ValueError("ImageNet-LT test labels do not match the CLIP synsets.")
+        return test
 
     def synchronize(self):
         if self.device.type == "cuda":

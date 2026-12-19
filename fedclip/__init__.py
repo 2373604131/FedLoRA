@@ -1,1 +1,1 @@
-"""Federated CLIP/LoRA and module-level G1-P deployment calibration."""
+"""Federated CLIP/LoRA with module calibration and a semantic 2KL gate."""

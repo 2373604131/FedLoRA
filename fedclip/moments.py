@@ -1,61 +1,8 @@
-"""Unlabeled reference sampling, client moments, and module G1-P weights."""
+"""Label-free image access and merged CLIP inference with cached prefixes."""
 import numpy as np
 
 SITES = [(layer, projection) for layer in range(12) for projection in "qkv"]
 SITE_NAMES = [f"{layer + 1:02d}{projection.upper()}" for layer, projection in SITES]
-
-
-def sample_reference(clients, cap=256, seed=42):
-    """No labels, class counts, predictions or test data are inputs."""
-    ids, owners, probabilities, populations, sampled = [], [], [], [], []
-    total = sum(map(len, clients))
-    if total == 0 or cap < 1:
-        raise ValueError("Reference requires nonempty clients and a positive cap")
-    for k, client in enumerate(clients):
-        n = len(client)
-        m = min(n, cap)
-        # Independent RNG for each client: adding an empty client cannot change others.
-        chosen = np.random.RandomState(seed + k).choice(np.asarray(client, dtype=np.int64), m, replace=False)
-        ids.extend(chosen.tolist())
-        owners.extend([k] * m)
-        probabilities.extend([n / total / m] * m if m else [])
-        populations.append(n)
-        sampled.append(m)
-    if len(set(ids)) != len(ids):
-        raise ValueError("Original client partition contains duplicate image indices")
-    return dict(indices=np.asarray(ids, dtype=np.int64), owners=np.asarray(owners, dtype=np.int64),
-                q=np.asarray(probabilities), n=np.asarray(populations, dtype=np.int64),
-                m=np.asarray(sampled, dtype=np.int64), p=np.asarray(populations) / total)
-
-
-class MomentAccumulator:
-    """Client-local unnormalized sums. No labels accepted by this interface."""
-    def __init__(self, clients, classes, sites=36):
-        self.M = np.zeros((clients, classes, sites), dtype=np.float64)
-        self.mu = np.zeros((clients, classes), dtype=np.float64)
-        self.S = np.zeros((clients, sites, sites), dtype=np.float64)
-
-    def add(self, a, d, owners, rho=None):
-        # Cache layout is B x sites x classes; mathematical M is classes x sites.
-        a, d = np.asarray(a, dtype=np.float64), np.asarray(d, dtype=np.float64)
-        rho = np.ones(len(a)) if rho is None else np.asarray(rho, dtype=np.float64)
-        for k in np.unique(owners):
-            mask = owners == k
-            ak, dk, r = a[mask], d[mask], rho[mask]
-            self.M[k] += np.einsum("b,bsc->cs", r, ak)
-            self.mu[k] += np.einsum("b,bc->c", r, dk)
-            self.S[k] += np.einsum("b,bsc,btc->st", r, ak, ak, optimize=True)
-
-    def local_means(self, counts):
-        denominator = np.maximum(counts, 1)
-        return (self.M / denominator[:, None, None], self.mu / denominator[:, None],
-                self.S / denominator[:, None, None])
-
-
-def aggregate_moments(Mk, muk, Sk, p):
-    """Only linear sums here. b=M.T@mu is formed AFTER this aggregation."""
-    return dict(M=np.einsum("k,kcs->cs", p, Mk), mu=np.einsum("k,kc->c", p, muk),
-                S=np.einsum("k,kst->st", p, Sk))
 
 
 class ImagesOnly:
@@ -123,13 +70,6 @@ class CachedVisual:
         for l in range(layer + 1, 12):
             x = self.block(x, l, self.full[l])
         return self.feature(x)
-
-
-def g1_weights(M,S):
-    """Exact frozen CIFAR expression: no epsilon, tau, rescaling or new fitting."""
-    diagonal=np.diag(S)
-    return np.clip(1-np.divide(np.sum(M*M,axis=0),diagonal,
-                              out=np.zeros(36),where=diagonal>0),0,1)
 
 
 class PlacesImagesOnly:

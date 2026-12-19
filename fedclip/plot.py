@@ -1,5 +1,6 @@
 """Export figures from freshly generated summary CSVs; no embedded results."""
 import argparse
+import json
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -19,12 +20,70 @@ def grouped(rows, keys):
 
 
 def load(root, name):
+    manifest = root / "summary.json"
+    if manifest.exists() and not json.loads(manifest.read_text(encoding="utf-8"))["tables"].get(name):
+        return []
     path = root / f"{name}.csv"
     return read_rows(path) if path.exists() else []
 
 
 def slug(value):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value)).strip("_")
+
+
+def deep_v_panels(plt, directions, margins):
+    """Mean direction and observed error change, plus matched score suppression."""
+    from .runtime import MAIN_METHODS
+
+    pairs = grouped(directions, ("backbone", "dataset"))
+    methods = [m for m in MAIN_METHODS if any(k[0] == m for k in pairs)]
+    datasets = [d for d in ("cifar100", "places", "imagenet") if any((m, d) in pairs for m in methods)]
+    dataset_labels = {"cifar100": "CIFAR", "places": "Places", "imagenet": "ImageNet"}
+    method_labels = {"Fed-GraB": "Fed-GraB*", "FedPuReL_GM": "FedPuReL GM"}
+    curves = grouped(margins, ("backbone",))
+    panels = 2 + bool(curves)
+    fig = plt.figure(figsize=(3.7 * panels, 4.2))
+    grid = fig.add_gridspec(max(1, len(curves)), panels, width_ratios=[1, 1] + ([1.7] if curves else []))
+    for col, (field, label, scale) in enumerate([
+            ("signed_head_tail", "Head–tail shift (×10⁻³)", 1000),
+            ("tail_to_head_delta_pp", "Δ tail-to-head error (pp)", 1)]):
+        ax = fig.add_subplot(grid[:, col])
+        matrix = np.full((len(methods), len(datasets)), np.nan)
+        for i, m in enumerate(methods):
+            for j, d in enumerate(datasets):
+                rows = pairs[m, d]
+                if rows:
+                    matrix[i, j] = scale * np.mean([float(r[field]) for r in rows])
+        bound = max(1e-12, np.nanmax(np.abs(matrix)))
+        ax.imshow(matrix, vmin=-bound, vmax=bound, cmap="RdBu_r", aspect="auto")
+        ax.set_xticks(range(len(datasets)), [dataset_labels[d] for d in datasets])
+        ax.set_yticks(range(len(methods)), [method_labels.get(m, m) for m in methods] if col == 0 else [])
+        ax.set_title(label)
+        for (i, j), value in np.ndenumerate(matrix):
+            if np.isfinite(value):
+                ax.text(j, i, f"{value:+.2f}", ha="center", va="center",
+                        color="white" if abs(value) > .61 * bound else "#132332", fontsize=9)
+    x = np.linspace(-45, 45, 680)
+    density_axes = []
+    for i, ((method,), rows) in enumerate(sorted(curves.items())):
+        ax = fig.add_subplot(grid[i, -1])
+        density_axes.append(ax)
+        ax.axvline(0, lw=.8, color="#666666", linestyle=":")
+        for tag, color, style in (("Shared", COLORS[1], "-"), ("Varying", COLORS[0], "--")):
+            delta = 1000 * np.array([float(r[tag]) for r in rows])
+            # Fixed-bandwidth Gaussian density on the plotted margin scale.
+            z = (x[:, None] - delta[None, :]) / 1.05
+            density = np.exp(-.5 * z ** 2).mean(axis=1) / (1.05 * np.sqrt(2 * np.pi))
+            ax.plot(x, density, style, color=color, label=f"{tag} · {100 * np.mean(delta > 0):.1f}% improved")
+            ax.fill_between(x, density, color=color, alpha=.12)
+        ax.set(title=method, xlim=(-45, 45), yticks=[])
+        ax.legend(frameon=False, fontsize=7)
+    if curves:
+        top = max(panel.get_ylim()[1] for panel in density_axes)
+        for panel in density_axes:
+            panel.set_ylim(0, top)
+        ax.set_xlabel("Change in tail margin (×10⁻³)")
+    return fig
 
 
 def main(argv=None):
@@ -49,7 +108,19 @@ def main(argv=None):
             exported.append(path.name)
         plt.close(fig)
 
-    rows = load(args.input, "ablation_summary")
+    for (dataset,), rows in grouped(load(args.input, "table3"), ("dataset",)).items():
+        fig, axes = plt.subplots(1, 2, figsize=(8, 3.3))
+        x = np.arange(len(rows))
+        for ax, group in zip(axes, ("All", "Tail")):
+            sd = [float(r[group + "_std"]) for r in rows] if int(rows[0]["training_seeds"]) > 1 else None
+            ax.bar(x, [float(r[group + "_mean"]) for r in rows], yerr=sd, capsize=3, width=.65,
+                   color=[COLORS[1] if r["variant"] == "B3" else COLORS[0] for r in rows])
+            ax.set_xticks(x, [r["variant"] for r in rows])
+            ax.set_ylabel(f"{group} macro accuracy (%)")
+            ax.set_title(f"{dataset} · " + ("Mean ± training SD" if sd else "One training seed"))
+        save(fig, "components_" + dataset)
+
+    rows = load(args.input, "matched_budget")
     if rows:
         fig, axes = plt.subplots(1, 2, figsize=(9, 3.3))
         x = np.arange(len(rows))
@@ -60,7 +131,7 @@ def main(argv=None):
             ax.set_ylabel(f"{group} macro accuracy (%)")
             ax.set_ylim(bottom=0)
             ax.set_title("Mean ± SD across training seeds")
-        save(fig, "ablation")
+        save(fig, "matched_budget")
 
     rows = [r for r in load(args.input, "lambda") if r.get("lambda", "") != ""]
     for key, cases in grouped(rows, ("run", "backbone")).items():
@@ -73,9 +144,7 @@ def main(argv=None):
         save(fig, "lambda_" + "_".join(key))
 
     all_main = load(args.input, "main_results")
-    main_rows = [r for r in all_main if r["dataset"] == "cifar100" and
-                 r.get("mode") == "federated" and r.get("disable_deep_v") in ("False", "false") and
-                 r["deployment"] in ("Unedited-GM", "G1-P") and str(r["seed"]) == "42"]
+    main_rows = [r for r in load(args.input, "imbalance") if r["deployment"] in ("Unedited-GM", "G1-P+")]
     by_if = grouped(main_rows, ("concentration", "backbone", "deployment"))
     if any(len({r["imbalance"] for r in cases}) > 1 for cases in by_if.values()):
         fig, axes = plt.subplots(1, 2, figsize=(10, 3.5))
@@ -85,10 +154,10 @@ def main(argv=None):
                 continue
             for ax, group in zip(axes, ("All", "Tail")):
                 ax.plot([int(r["imbalance"]) for r in cases], [float(r[group]) for r in cases],
-                        marker="o", linestyle="-" if rule == "G1-P" else "--", markersize=4,
+                        marker="o", linestyle="-" if rule == "G1-P+" else "--", markersize=4,
                         label=f"{backbone} / {rule} / Dir {concentration}")
                 ax.set(xlabel="Nominal imbalance factor", ylabel=f"{group} macro accuracy (%)", xscale="log")
-                ax.set_xticks([1, 50, 100, 200, 500], ["1", "50", "100", "200", "500"])
+                ax.set_xticks([1, 20, 50, 100, 200, 500], ["1", "20", "50", "100", "200", "500"])
         axes[1].legend(frameon=False, fontsize=7, loc="best")
         save(fig, "imbalance")
 
@@ -107,14 +176,14 @@ def main(argv=None):
         save(fig, "depth_boundaries_" + "_".join(key))
 
     control_keys = ("dataset", "imbalance", "concentration", "data_seed", "seed", "backbone")
-    controls = [r for r in all_main if r["deployment"] in ("Unedited-GM", "G1-P")]
+    controls = [r for r in all_main if r["deployment"] in ("Unedited-GM", "G1-P+")]
     for key, cases in grouped(controls, control_keys).items():
         settings = sorted({(r["mode"], r["disable_deep_v"]) for r in cases})
         if len(settings) < 2:
             continue
         fig, axes = plt.subplots(1, 2, figsize=(9, 3.6))
         for ax, group in zip(axes, ("All", "Tail")):
-            for j, deployment in enumerate(("Unedited-GM", "G1-P")):
+            for j, deployment in enumerate(("Unedited-GM", "G1-P+")):
                 values = [next((float(r[group]) for r in cases if (r["mode"], r["disable_deep_v"]) == setting
                                 and r["deployment"] == deployment), np.nan) for setting in settings]
                 ax.bar(np.arange(len(settings)) + (j - .5) * .36, values, width=.36, label=deployment)
@@ -173,6 +242,7 @@ def main(argv=None):
         save(fig, "gain_decomposition_" + "_".join(key))
 
     for key, cases in grouped(load(args.input, "module_weights"), ("run", "backbone")).items():
+        cases = [r for r in cases if r["draw"] == "0"]
         if len(cases) != 36:
             continue
         lookup = {r["site"]: float(r["weight"]) for r in cases}
@@ -182,7 +252,7 @@ def main(argv=None):
         ax.set_xticks(range(3), list("QKV"))
         ax.set_yticks(range(12), range(1, 13))
         ax.set(xlabel="Projection", ylabel="Visual block", title=key[1])
-        fig.colorbar(im, ax=ax, label="G1-P retention")
+        fig.colorbar(im, ax=ax, label="G1-P+ retention (draw 0)")
         save(fig, "weights_" + "_".join(key))
 
     for key, cases in grouped(load(args.input, "reference_budget"), ("run", "backbone")).items():
@@ -192,8 +262,50 @@ def main(argv=None):
             ax.errorbar([int(r["cap"]) for r in cases], [float(r[group + "_mean"]) for r in cases],
                         yerr=[float(r[group + "_std"]) for r in cases], marker="o", capsize=3)
             ax.set(xlabel="Reference cap per client", ylabel=f"{group} macro accuracy (%)", xscale="log")
-            ax.set_xticks([16, 32, 64, 128, 256], ["16", "32", "64", "128", "256"])
+            ax.set_xticks([int(r["cap"]) for r in cases], [r["cap"] for r in cases])
         save(fig, "reference_budget_" + "_".join(key))
+
+    def canonical(row):
+        return (row["seed"] == row["data_seed"] == "42" and row["concentration"] == "0.5"
+                and row["imbalance"] in ("100", "") and row["mode"] == "federated"
+                and row["disable_deep_v"].lower() == "false")
+
+    bins = [r for r in load(args.input, "prediction_bins") if canonical(r)
+            and r["dataset"] == "cifar100" and r["backbone"] == "FedAvg"]
+    if bins:
+        names = ["Zero-Shot", "Unedited-GM", "WiSE-FT", "LiNeS", "G1-P+"]
+        values = grouped(bins, ("deployment", "bin"))
+        matrix = np.array([[np.mean([float(r["ratio"]) for r in values[name, str(i)]])
+                            for i in range(1, 11)] for name in names])
+        bound = max(.01, float(np.abs(np.log2(np.maximum(matrix, .01))).max()))
+        fig, ax = plt.subplots(figsize=(7, 3))
+        im = ax.imshow(np.log2(np.maximum(matrix, .01)), cmap="RdBu_r", vmin=-bound, vmax=bound, aspect="auto")
+        ax.set_yticks(range(len(names)), names)
+        ax.set_xticks(range(10), range(1, 11))
+        ax.set_xlabel("CIFAR-100-LT classes by decreasing training frequency (10 per bin)")
+        fig.colorbar(im, ax=ax, label="log₂(predicted / true)")
+        save(fig, "prediction_bias")
+
+    endpoints = [r for r in load(args.input, "tail_endpoints") if canonical(r)
+                 and r["backbone"] == "FedAvg" and r["zero_correct"] == r["gm_correct"] == "False"
+                 and r["accuracy"]]
+    if endpoints:
+        datasets = sorted({r["dataset"] for r in endpoints})
+        fig, ax = plt.subplots(figsize=(6.4, 3.5))
+        for j, name in enumerate(("WiSE-FT", "LiNeS", "MonoSoup", "G1-P+")):
+            rates = [np.mean([float(r["accuracy"]) for r in endpoints
+                              if r["dataset"] == ds and r["deployment"] == name]) for ds in datasets]
+            ax.bar(np.arange(len(datasets)) + (j - 1.5) * .19, rates, width=.18, label=name)
+        ax.set_xticks(range(len(datasets)), datasets)
+        ax.set_ylabel("Corrected tail images (%)")
+        ax.set_title("Tail images missed by both zero-shot CLIP and FedAvg")
+        ax.legend(frameon=False, fontsize=8, ncol=2)
+        save(fig, "tail_recovery")
+
+    directions = [r for r in load(args.input, "deep_v_direction") if canonical(r)]
+    margins = [r for r in load(args.input, "tail_margin_changes") if canonical(r)]
+    if any(r["backbone"] == "FedAvg" for r in directions):
+        save(deep_v_panels(plt, directions, margins), "deep_v_response")
 
     if not exported:
         p.error("No supported summary tables were found.")

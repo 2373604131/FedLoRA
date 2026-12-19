@@ -6,8 +6,8 @@ def groups(split):
     counts = np.asarray(split["class_counts"])
     return dict(All=list(range(len(counts))), **split["groups"],
                 Many=np.flatnonzero(counts > 100).tolist(),
-                Medium=np.flatnonzero((counts > 20) & (counts <= 100)).tolist(),
-                Few=np.flatnonzero(counts <= 20).tolist())
+                Medium=np.flatnonzero((counts >= 20) & (counts <= 100)).tolist(),
+                Few=np.flatnonzero(counts < 20).tolist())
 
 
 def per_class(pred, labels, classes):
